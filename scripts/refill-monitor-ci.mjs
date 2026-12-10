@@ -120,48 +120,85 @@ async function ensureRefillTables(pool) {
   `);
 }
 
+function normalizeVapidSubject(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'mailto:admin@example.com';
+  if (
+    trimmed.startsWith('mailto:') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://')
+  ) {
+    return trimmed;
+  }
+  return trimmed.includes('@') ? `mailto:${trimmed}` : 'mailto:admin@example.com';
+}
+
 async function sendAlerts(pool, alert) {
   const title = `Cash Limit Exceeded — ID ${alert.playerId}`;
   const body = `Amount: ${alert.amount} NPR — "${alert.message}"`;
 
   // 1. Web Push (if VAPID keys + DB configured)
-  const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
-  const vapidPrivate = process.env.VAPID_PRIVATE_KEY;
-  const vapidSubject = process.env.VAPID_SUBJECT || 'mailto:admin@example.com';
+  const vapidPublic = (
+    process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
+    process.env.VAPID_PUBLIC_KEY ||
+    ''
+  ).trim();
+  const vapidPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const vapidSubject = normalizeVapidSubject(process.env.VAPID_SUBJECT);
 
-  if (pool && vapidPublic && vapidPrivate) {
+  if (!pool) {
+    console.warn('[CI] Web Push skipped: database pool not configured.');
+  } else if (!vapidPublic || !vapidPrivate) {
+    console.warn('[CI] Web Push skipped: NEXT_PUBLIC_VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY not set.');
+  } else {
     try {
       setVapidDetails(vapidSubject, vapidPublic, vapidPrivate);
       const { rows: subs } = await pool.query(
         `select id, endpoint, p256dh, auth from public.push_subscriptions where enabled = true`
       );
-      const payload = JSON.stringify({
-        title,
-        body,
-        tag: `refill-alert-${alert.playerId}`,
-        url: '/refill-monitor',
-        type: 'ACTIVE',
-        timestamp: Date.now(),
-      });
-      const expiredIds = [];
-      await Promise.allSettled(
-        subs.map(async (sub) => {
-          try {
-            await sendNotification(
-              { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-              payload,
-              { TTL: 3600 }
-            );
-          } catch (err) {
-            const code = err && typeof err === 'object' ? err.statusCode : undefined;
-            if (code === 404 || code === 410) expiredIds.push(sub.id);
-          }
-        })
-      );
-      if (expiredIds.length > 0) {
-        await pool.query(`delete from public.push_subscriptions where id = any($1::uuid[])`, [
-          expiredIds,
-        ]);
+      if (subs.length === 0) {
+        console.warn('[CI] Web Push skipped: 0 enabled subscriptions in push_subscriptions.');
+      } else {
+        const payload = JSON.stringify({
+          title,
+          body,
+          tag: `refill-alert-${alert.alertId}`,
+          url: '/refill-monitor',
+          type: 'ACTIVE',
+          timestamp: Date.now(),
+        });
+        let sent = 0;
+        let failed = 0;
+        const expiredIds = [];
+        await Promise.allSettled(
+          subs.map(async (sub) => {
+            try {
+              await sendNotification(
+                { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+                payload,
+                { TTL: 3600, urgency: 'high' }
+              );
+              sent += 1;
+            } catch (err) {
+              const code = err && typeof err === 'object' ? err.statusCode : undefined;
+              if (code === 404 || code === 410) {
+                expiredIds.push(sub.id);
+              } else {
+                failed += 1;
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error(`[CI] Web Push send error (status=${code ?? 'unknown'}): ${msg}`);
+              }
+            }
+          })
+        );
+        if (expiredIds.length > 0) {
+          await pool.query(`delete from public.push_subscriptions where id = any($1::uuid[])`, [
+            expiredIds,
+          ]);
+        }
+        console.log(
+          `[CI] Web Push dispatched: sent=${sent} failed=${failed} pruned=${expiredIds.length}`
+        );
       }
     } catch (err) {
       console.error('[CI] Web Push dispatch failed:', err);
@@ -220,6 +257,64 @@ async function persistStorageState(pool, context) {
     }
   } catch (err) {
     console.warn('[RefillMonitor CI] Failed to refresh storageState:', err);
+  }
+}
+
+async function triggerNextWorkflowRun(loopDurationSeconds) {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) return;
+
+  const workflowFile = process.env.WORKFLOW_FILE || 'refill-monitor.yml';
+  const ref = process.env.GITHUB_REF_NAME || 'main';
+  const currentRunId = Number(process.env.GITHUB_RUN_ID || '0');
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const runsRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/runs?per_page=10`,
+      { headers }
+    );
+    if (runsRes.ok) {
+      const runsData = await runsRes.json();
+      const pending = Array.isArray(runsData.workflow_runs)
+        ? runsData.workflow_runs.some(
+            (run) =>
+              run &&
+              Number(run.id) !== currentRunId &&
+              ['queued', 'waiting', 'pending', 'requested'].includes(String(run.status))
+          )
+        : false;
+      if (pending) {
+        console.log('[RefillMonitor CI] Next workflow run is already queued; skipping self-dispatch.');
+        return;
+      }
+    }
+
+    const dispatchRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ref,
+          inputs: { loop_duration_seconds: String(loopDurationSeconds) },
+        }),
+      }
+    );
+    if (dispatchRes.ok) {
+      console.log(`[RefillMonitor CI] Dispatched next continuous run (${ref}, ${loopDurationSeconds}s).`);
+    } else {
+      const errText = await dispatchRes.text().catch(() => '');
+      console.warn(`[RefillMonitor CI] Self-dispatch returned HTTP ${dispatchRes.status}: ${errText}`);
+    }
+  } catch (err) {
+    console.warn('[RefillMonitor CI] Failed to self-dispatch next run:', err);
   }
 }
 
@@ -291,60 +386,63 @@ async function main() {
     const localFileConfig = readLocalFileConfig();
     let { ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig);
 
-    // Resolve 1win storageState (env secret first, then encrypted DB session)
-    let storageState = null;
-    if (process.env.ONEWIN_STORAGE_STATE) {
-      storageState = parseStorageState(process.env.ONEWIN_STORAGE_STATE);
-    } else if (dbRow?.encrypted_storage_state) {
-      const decrypted = decryptText(dbRow.encrypted_storage_state);
-      if (decrypted) storageState = parseStorageState(decrypted);
-    }
-
-    const loginEmail = process.env.ONEWIN_LOGIN_EMAIL || '';
-    const loginPassword = process.env.ONEWIN_LOGIN_PASSWORD || '';
-    const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
-    let cycle = dbRow?.cycle_count ?? 0;
-    let alertCount = dbRow?.alert_count ?? 0;
-    let latestAlert = dbRow?.latest_alert ?? null;
-    let lastError = null;
-
-    if (!storageState && (!loginEmail || !loginPassword)) {
-      cycle += 1;
-      const msg =
-        'No 1win login session found. Run `npm run refill:export-session` locally or sync your session in /refill-monitor, or set ONEWIN_STORAGE_STATE in GitHub Secrets.';
-      console.warn(`[RefillMonitor CI] ${msg}`);
-      if (pool) {
-        await pool.query(
-          `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-           values ($1, $2, $3, $4, $5, $6)`,
-          [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', msg, 'github-actions']
-        );
-        await pool.query(
-          `update public.refill_monitor_state
-           set cycle_count = $1,
-               last_cycle_at = now(),
-               last_source = 'github-actions',
-               last_error = $2,
-               updated_at = now()
-           where id = 1`,
-          [cycle, msg]
-        );
-      }
-      appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${msg}`);
-      return;
-    }
-
-    const hasDisplay = Boolean(process.env.DISPLAY);
-    const browser = await chromium.launch({
-      headless: !hasDisplay,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-blink-features=AutomationControlled',
-      ],
-    });
+    let browser = null;
+    let shouldSelfChain = false;
 
     try {
+      // Resolve 1win storageState (env secret first, then encrypted DB session)
+      let storageState = null;
+      if (process.env.ONEWIN_STORAGE_STATE) {
+        storageState = parseStorageState(process.env.ONEWIN_STORAGE_STATE);
+      } else if (dbRow?.encrypted_storage_state) {
+        const decrypted = decryptText(dbRow.encrypted_storage_state);
+        if (decrypted) storageState = parseStorageState(decrypted);
+      }
+
+      const loginEmail = process.env.ONEWIN_LOGIN_EMAIL || '';
+      const loginPassword = process.env.ONEWIN_LOGIN_PASSWORD || '';
+      const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
+      let cycle = dbRow?.cycle_count ?? 0;
+      let alertCount = dbRow?.alert_count ?? 0;
+      let latestAlert = dbRow?.latest_alert ?? null;
+      let lastError = null;
+
+      if (!storageState && (!loginEmail || !loginPassword)) {
+        cycle += 1;
+        const msg =
+          'No 1win login session found. Run `npm run refill:export-session` locally or sync your session in /refill-monitor, or set ONEWIN_STORAGE_STATE in GitHub Secrets.';
+        console.warn(`[RefillMonitor CI] ${msg}`);
+        if (pool) {
+          await pool.query(
+            `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+             values ($1, $2, $3, $4, $5, $6)`,
+            [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', msg, 'github-actions']
+          );
+          await pool.query(
+            `update public.refill_monitor_state
+             set cycle_count = $1,
+                 last_cycle_at = now(),
+                 last_source = 'github-actions',
+                 last_error = $2,
+                 updated_at = now()
+             where id = 1`,
+            [cycle, msg]
+          );
+        }
+        appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${msg}`);
+        return;
+      }
+
+      const hasDisplay = Boolean(process.env.DISPLAY);
+      browser = await chromium.launch({
+        headless: !hasDisplay,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-blink-features=AutomationControlled',
+        ],
+      });
+
       const context = await browser.newContext({
         ...(storageState ? { storageState } : {}),
         viewport: { width: 1366, height: 850 },
@@ -502,9 +600,41 @@ async function main() {
         await persistStorageState(pool, context);
       }
 
+      if (process.env.SELF_CHAIN === 'true' && loopDurationSeconds > 0 && authenticated) {
+        let enabledNow = true;
+        if (pool && !forceRun) {
+          const checkRes = await pool
+            .query(`select cloud_enabled from public.refill_monitor_state where id = 1 limit 1`)
+            .catch(() => ({ rows: [] }));
+          if (checkRes.rows[0]?.cloud_enabled === false) {
+            enabledNow = false;
+          }
+        }
+        shouldSelfChain = enabledNow;
+      }
+
       await context.close().catch(() => {});
+
+      if (shouldSelfChain) {
+        await triggerNextWorkflowRun(loopDurationSeconds);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fatal refill monitor run error';
+      if (pool) {
+        await pool
+          .query(
+            `update public.refill_monitor_state
+             set last_source = 'github-actions',
+                 last_error = $1,
+                 updated_at = now()
+             where id = 1`,
+            [msg]
+          )
+          .catch(() => {});
+      }
+      throw err;
     } finally {
-      await browser.close().catch(() => {});
+      if (browser) await browser.close().catch(() => {});
     }
   } finally {
     if (pool) await pool.end().catch(() => {});

@@ -2,9 +2,9 @@ name: 1win Refill Monitor Cron
 
 on:
   schedule:
-    # GitHub Actions minimum schedule frequency is every 5 minutes (offset avoids :00/:05 queue spikes);
-    # the script loops internally every interval_seconds (default 60s = 1 min, as low as 10s) for ~4.5m.
-    - cron: '1-59/5 * * * *'
+    # Watchdog fallback every 15 minutes in case a continuous self-chained run stops;
+    # each run loops every interval_seconds (default 60s = 1 min, as low as 10s) for ~14 min and self-chains.
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       ids:
@@ -21,10 +21,13 @@ on:
         default: false
         type: boolean
       loop_duration_seconds:
-        description: 'Loop duration in seconds (275 = ~5 one-minute cycles; 0 = single check)'
+        description: 'Loop duration in seconds (840 = ~14 min continuous 1m cycles; 0 = single check)'
         required: false
-        default: '275'
+        default: '840'
         type: string
+
+permissions:
+  actions: write
 
 concurrency:
   group: refill-monitor-cron
@@ -33,7 +36,7 @@ concurrency:
 jobs:
   refill-monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,13 +64,8 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json', 'package.json') }}
 
-      - name: Install Chromium for Playwright (once per lockfile change)
-        if: steps.cache-playwright.outputs.cache-hit != 'true'
+      - name: Install Playwright Chromium and OS deps
         run: npx playwright-core install chromium --with-deps
-
-      - name: Install Playwright OS dependencies (when Chromium cached)
-        if: steps.cache-playwright.outputs.cache-hit == 'true'
-        run: npx playwright-core install-deps chromium
 
       - name: Run 1win Refill Monitor
         env:
@@ -86,7 +84,13 @@ jobs:
           REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
           LOOP_INTERVAL_SECONDS: ${{ vars.LOOP_INTERVAL_SECONDS }}
           FORCE_RUN: ${{ inputs.force_run }}
-          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '275' || inputs.loop_duration_seconds || '275' }}
+          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '840' || inputs.loop_duration_seconds || '840' }}
+          SELF_CHAIN: 'true'
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_FILE: refill-monitor.yml
         run: |
           if command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x850x24" node scripts/refill-monitor-ci.mjs

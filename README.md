@@ -87,7 +87,7 @@ To test the monitoring engine without an external API, assign an account with:
 
 1. Push this repository to GitHub.
 2. Import the repository in **Vercel** and add all environment variables from `.env.example`.
-3. `vercel.json` is configured with a daily fallback cron (`0 0 * * *`) for Vercel Hobby plan compatibility, while `.github/workflows/account-monitor.yml` and `.github/workflows/refill-monitor.yml` run every 5 minutes and loop internally every **1 minute** (5 cycles per run):
+3. `vercel.json` is configured with a daily fallback cron (`0 0 * * *`) for Vercel Hobby plan compatibility, while `.github/workflows/account-monitor.yml` and `.github/workflows/refill-monitor.yml` run continuous self-chaining **1-minute** loops (14–15 minutes per job, backed by a 15-minute watchdog cron):
    ```json
    {
      "crons": [

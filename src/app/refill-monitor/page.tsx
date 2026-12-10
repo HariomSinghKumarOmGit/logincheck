@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Bell,
+  BellOff,
   CheckCircle2,
   Cloud,
   Globe,
@@ -25,6 +26,14 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushStatus,
+  isPushExplicitlyDisabled,
+  sendTestWebPush,
+  type PushStatusResult,
+} from '@/lib/push-client';
 
 type CheckOutcome = 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED';
 
@@ -121,22 +130,27 @@ function playAlertChime(audioCtxRef: React.MutableRefObject<AudioContext | null>
   }
 }
 
-function fireBrowserNotification(title: string, body: string) {
+function fireBrowserNotification(title: string, body: string, tag?: string) {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
 
+  const resolvedTag = tag ?? `refill-alert-${Date.now()}`;
   try {
     new Notification(title, {
       body,
+      icon: '/icon-192x192.png',
       requireInteraction: true,
-      tag: `refill-alert-${Date.now()}`,
+      tag: resolvedTag,
     });
   } catch {
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker.ready.then((reg) => {
         void reg.showNotification(title, {
           body,
+          icon: '/icon-192x192.png',
+          badge: '/icon-192x192.png',
           requireInteraction: true,
+          tag: resolvedTag,
         });
       });
     }
@@ -164,6 +178,8 @@ export default function RefillMonitorPage() {
   const [busy, setBusy] = React.useState(false);
   const [soundEnabled, setSoundEnabled] = React.useState(true);
   const [notifPermission, setNotifPermission] = React.useState<NotificationPermission>('default');
+  const [pushStatus, setPushStatus] = React.useState<PushStatusResult | null>(null);
+  const [pushBusy, setPushBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [apiError, setApiError] = React.useState<string | null>(null);
 
@@ -173,10 +189,42 @@ export default function RefillMonitorPage() {
   const inFlightRef = React.useRef(false);
   const consecutiveErrorsRef = React.useRef(0);
   const snapshotRef = React.useRef<MonitorSnapshot | null>(null);
+  const pushStatusRef = React.useRef<PushStatusResult | null>(null);
+  const soundEnabledRef = React.useRef(true);
 
   React.useEffect(() => {
     snapshotRef.current = snapshot;
   }, [snapshot]);
+
+  React.useEffect(() => {
+    pushStatusRef.current = pushStatus;
+  }, [pushStatus]);
+
+  React.useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  const refreshPushState = React.useCallback(async () => {
+    let next = await getPushStatus('refill');
+    if (
+      next.supported &&
+      next.permission === 'granted' &&
+      next.vapidConfigured &&
+      !next.isSubscribed &&
+      !isPushExplicitlyDisabled('refill')
+    ) {
+      const synced = await enablePushNotifications({
+        scope: 'refill',
+        requestPermission: false,
+      });
+      if (synced.ok) {
+        next = await getPushStatus('refill');
+      }
+    }
+    setPushStatus(next);
+    setNotifPermission(next.permission);
+    return next;
+  }, []);
 
   const unlockAudio = React.useCallback(() => {
     try {
@@ -238,10 +286,13 @@ export default function RefillMonitorPage() {
           if (soundEnabled) {
             playAlertChime(audioCtxRef);
           }
-          fireBrowserNotification(
-            `Cash Limit Exceeded — ID ${data.latestAlert.playerId}`,
-            `Amount: ${data.latestAlert.amount} NPR — "${data.latestAlert.message}"`
-          );
+          if (!pushStatusRef.current?.isSubscribed) {
+            fireBrowserNotification(
+              `Cash Limit Exceeded — ID ${data.latestAlert.playerId}`,
+              `Amount: ${data.latestAlert.amount} NPR — "${data.latestAlert.message}"`,
+              `refill-alert-${data.latestAlert.alertId}`
+            );
+          }
         }
       }
     } catch {
@@ -254,9 +305,9 @@ export default function RefillMonitorPage() {
   }, [soundEnabled]);
 
   React.useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      queueMicrotask(() => setNotifPermission(Notification.permission));
-    }
+    queueMicrotask(() => {
+      void refreshPushState();
+    });
 
     let cancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -290,43 +341,138 @@ export default function RefillMonitorPage() {
       }
     };
 
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'PUSH_RECEIVED') {
+        if (soundEnabledRef.current) {
+          playAlertChime(audioCtxRef);
+        }
+        void fetchSnapshot();
+      }
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
     void init();
 
     return () => {
       cancelled = true;
       if (pollTimer) clearTimeout(pollTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
     };
-  }, [fetchSnapshot]);
+  }, [fetchSnapshot, refreshPushState]);
 
   const handleRequestNotifications = async () => {
     unlockAudio();
-    if (!('Notification' in window)) {
-      setFeedback({ type: 'error', text: 'Browser notifications are not supported in this browser.' });
-      return;
+    setPushBusy(true);
+    setFeedback(null);
+    try {
+      const result = await enablePushNotifications({
+        scope: 'refill',
+        requestPermission: true,
+      });
+      await refreshPushState();
+      if (!result.ok) {
+        setFeedback({
+          type: 'error',
+          text: result.error ?? 'Failed to enable background Web Push notifications.',
+        });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        text: 'Background Web Push enabled! Native device notifications will appear even when this tab is closed.',
+      });
+    } finally {
+      setPushBusy(false);
     }
-    const perm = await Notification.requestPermission();
-    setNotifPermission(perm);
-    setFeedback({
-      type: perm === 'granted' ? 'success' : 'error',
-      text:
-        perm === 'granted'
-          ? 'Browser notifications enabled for this device.'
-          : 'Notification permission was denied.',
-    });
   };
 
-  const handleTestAlert = () => {
+  const handleDisablePush = async () => {
+    setPushBusy(true);
+    setFeedback(null);
+    try {
+      await disablePushNotifications('refill');
+      await refreshPushState();
+      setFeedback({ type: 'success', text: 'Background Web Push disabled for this device.' });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to disable push notifications.',
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestAlert = async () => {
     unlockAudio();
     if (soundEnabled) {
       playAlertChime(audioCtxRef);
     }
-    fireBrowserNotification(
-      'Test Alert — 1win Refill Monitor',
-      'Cash limit exceeded notification + sound test succeeded.'
-    );
-    setFeedback({ type: 'success', text: 'Triggered test sound + browser notification.' });
+
+    setPushBusy(true);
+    try {
+      let currentStatus = pushStatus;
+      if (
+        !currentStatus?.isSubscribed &&
+        currentStatus?.supported &&
+        currentStatus.permission === 'granted' &&
+        currentStatus.vapidConfigured
+      ) {
+        const synced = await enablePushNotifications({
+          scope: 'refill',
+          requestPermission: false,
+        });
+        if (synced.ok) {
+          currentStatus = await refreshPushState();
+        }
+      }
+
+      if (currentStatus?.isSubscribed) {
+        const pushRes = await sendTestWebPush({
+          url: '/refill-monitor',
+          endpoint: currentStatus.endpoint,
+        });
+        if (pushRes.ok) {
+          setFeedback({
+            type: 'success',
+            text: `Triggered test chime + native background Web Push (${pushRes.sent} device).`,
+          });
+        } else {
+          setFeedback({
+            type: 'error',
+            text: pushRes.error ?? 'Background Web Push test failed.',
+          });
+        }
+        return;
+      }
+
+      if ('Notification' in window && Notification.permission === 'granted') {
+        fireBrowserNotification(
+          'Test Alert — 1win Refill Monitor',
+          'In-tab notification succeeded, but background Web Push is not subscribed yet.'
+        );
+        setFeedback({
+          type: 'error',
+          text: currentStatus?.vapidConfigured === false
+            ? 'In-tab alert fired, but server VAPID keys are missing so closed-tab push cannot run yet.'
+            : 'In-tab alert fired, but click Enable Push to arm closed-tab background notifications.',
+        });
+        return;
+      }
+
+      setFeedback({
+        type: 'error',
+        text: 'Click Enable Push first to allow native device notifications.',
+      });
+    } finally {
+      setPushBusy(false);
+    }
   };
 
   const handleOpenBrowser = async () => {
@@ -561,9 +707,12 @@ export default function RefillMonitorPage() {
     setBusy(true);
     setFeedback(null);
     try {
-      if ('Notification' in window && Notification.permission === 'default') {
-        const perm = await Notification.requestPermission();
-        setNotifPermission(perm);
+      if (!isPushExplicitlyDisabled('refill')) {
+        await enablePushNotifications({
+          scope: 'refill',
+          requestPermission: typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default',
+        });
+        await refreshPushState();
       }
 
       const ids = parseIdsInput(idsText);
@@ -734,7 +883,7 @@ export default function RefillMonitorPage() {
               </div>
               <p className="mt-0.5 text-blue-200/90">
                 Local Chrome GUI cannot run directly on Vercel serverless functions, so automated checks run on{' '}
-                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) every 1 minute (5 cycles per 5-minute cron window).
+                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) every 1 minute (continuous self-chained 14-minute loops with a 15-minute watchdog cron).
                 IDs, amounts, and logs saved here sync automatically with GitHub Actions via Postgres.
               </p>
             </div>
@@ -996,19 +1145,48 @@ export default function RefillMonitorPage() {
               <div className="space-y-2 pt-2 border-t border-border">
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>Device Notifications</span>
-                  <span className="font-medium uppercase">{notifPermission}</span>
+                  <span className="font-medium uppercase">
+                    {pushStatus?.isSubscribed
+                      ? `PUSH ACTIVE (${pushStatus.deviceCount})`
+                      : notifPermission}
+                  </span>
                 </div>
+                {pushStatus && !pushStatus.supported && (
+                  <p className="text-[11px] text-amber-400">
+                    {pushStatus.unsupportedReason ?? 'Web Push requires HTTPS or http://localhost.'}
+                  </p>
+                )}
+                {pushStatus && pushStatus.supported && !pushStatus.vapidConfigured && (
+                  <p className="text-[11px] text-amber-400">
+                    VAPID keys missing on server (set NEXT_PUBLIC_VAPID_PUBLIC_KEY &amp; VAPID_PRIVATE_KEY).
+                  </p>
+                )}
                 <div className="grid grid-cols-2 gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleRequestNotifications}
-                    className="gap-1.5"
-                  >
-                    <Bell className="h-3.5 w-3.5" />
-                    Enable Push
-                  </Button>
+                  {pushStatus?.isSubscribed ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pushBusy}
+                      onClick={() => void handleDisablePush()}
+                      className="gap-1.5"
+                    >
+                      <BellOff className="h-3.5 w-3.5 text-emerald-500" />
+                      {pushBusy ? 'Updating...' : 'Disable Push'}
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pushBusy}
+                      onClick={() => void handleRequestNotifications()}
+                      className="gap-1.5"
+                    >
+                      <Bell className="h-3.5 w-3.5" />
+                      {pushBusy ? 'Enabling...' : 'Enable Push'}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     variant="outline"
@@ -1036,10 +1214,11 @@ export default function RefillMonitorPage() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={handleTestAlert}
+                  disabled={pushBusy}
+                  onClick={() => void handleTestAlert()}
                   className="w-full text-xs"
                 >
-                  Test Notification + Sound
+                  {pushBusy ? 'Testing Push...' : 'Test Background Push + Sound'}
                 </Button>
               </div>
             </CardContent>

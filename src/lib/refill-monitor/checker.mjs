@@ -163,7 +163,7 @@ export async function attemptCredentialLogin(page, loginId, password) {
  * @param {import('playwright-core').Page} page
  * @param {string} playerId
  * @param {number} amount
- * @param {{ loginEmail?: string; loginPassword?: string }} [authOptions]
+ * @param {{ loginEmail?: string; loginPassword?: string; _retriedOnAuth?: boolean }} [authOptions]
  * @returns {Promise<{ outcome: 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED'; message: string }>}
  */
 export async function checkSingleId(page, playerId, amount, authOptions = {}) {
@@ -255,7 +255,7 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     const lingering = await readTopRightToast(page, new Set());
     if (
       !lingering ||
-      !/cash limit exceeded|cash id limit|user not allowed|can't make deposit|cant make deposit/i.test(
+      !/cash limit exceeded|cash id limit|user not allowed|can't make deposit|cant make deposit|unauthorized|unauthenticated|session expired/i.test(
         lingering
       )
     ) {
@@ -285,6 +285,24 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
   }
 
   const classified = classifyToastMessage(toastText);
+  if (
+    classified.outcome === 'OTHER' &&
+    /\bunauthorized\b|\bunauthenticated\b|\bsession expired\b/i.test(classified.normalized)
+  ) {
+    if (!authOptions._retriedOnAuth) {
+      await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await page.waitForTimeout(1500);
+      return checkSingleId(page, playerId, amount, {
+        ...authOptions,
+        _retriedOnAuth: true,
+      });
+    }
+    return {
+      outcome: 'AUTH_REQUIRED',
+      message: `1win returned "${classified.normalized}". Please sign in or sync a fresh 1win login session.`,
+    };
+  }
+
   return {
     outcome: classified.outcome,
     message: classified.normalized,

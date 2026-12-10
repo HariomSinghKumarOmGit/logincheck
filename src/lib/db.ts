@@ -122,15 +122,19 @@ export async function ensureSchema(): Promise<void> {
 
         create table if not exists public.push_subscriptions (
           id uuid primary key default gen_random_uuid(),
-          user_id uuid not null references public.profiles(id) on delete cascade,
+          user_id uuid references public.profiles(id) on delete cascade,
           endpoint text unique not null,
           p256dh text not null,
           auth text not null,
           user_agent text,
+          scope text not null default 'account',
           enabled boolean not null default true,
           created_at timestamptz not null default now(),
           updated_at timestamptz not null default now()
         );
+
+        alter table public.push_subscriptions alter column user_id drop not null;
+        alter table public.push_subscriptions add column if not exists scope text not null default 'account';
 
         create table if not exists public.monitoring_settings (
           id integer primary key default 1 check (id = 1),
@@ -156,6 +160,25 @@ export async function ensureSchema(): Promise<void> {
         insert into public.monitoring_settings (id)
         values (1)
         on conflict (id) do nothing;
+
+        create table if not exists public.schema_migrations (
+          name text primary key,
+          applied_at timestamptz not null default now()
+        );
+
+        do $$
+        begin
+          if not exists (
+            select 1 from public.schema_migrations where name = 'default_interval_60'
+          ) then
+            update public.monitoring_settings
+            set interval_seconds = 60,
+                updated_at = now()
+            where id = 1 and interval_seconds = 120;
+
+            insert into public.schema_migrations (name) values ('default_interval_60');
+          end if;
+        end $$;
 
         create table if not exists public.refill_monitor_state (
           id integer primary key default 1 check (id = 1),
