@@ -22,21 +22,9 @@ export function UserDashboardClient({
   initialNotifications: NotificationItem[];
 }) {
   const router = useRouter();
-  const [accounts, setAccounts] = React.useState<MonitoredAccount[]>(initialAccounts);
-  const [logs, setLogs] = React.useState<MonitoringLog[]>(initialLogs);
-  const [notifications, setNotifications] = React.useState<NotificationItem[]>(initialNotifications);
-
-  React.useEffect(() => {
-    setAccounts(initialAccounts);
-  }, [initialAccounts]);
-
-  React.useEffect(() => {
-    setLogs(initialLogs);
-  }, [initialLogs]);
-
-  React.useEffect(() => {
-    setNotifications(initialNotifications);
-  }, [initialNotifications]);
+  const accounts = initialAccounts;
+  const logs = initialLogs;
+  const notifications = initialNotifications;
 
   React.useEffect(() => {
     const timer = setInterval(() => {

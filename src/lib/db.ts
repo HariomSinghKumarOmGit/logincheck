@@ -31,9 +31,18 @@ export function isDatabaseConfigured(): boolean {
 
 export function getPool(): Pool {
   if (!globalThis.__apPgPool) {
-    const connectionString = getConnectionString();
-    const isLocal =
-      connectionString.includes('localhost') || connectionString.includes('127.0.0.1');
+    const rawUrl = getConnectionString();
+    const isLocal = rawUrl.includes('localhost') || rawUrl.includes('127.0.0.1');
+    let connectionString = rawUrl;
+    if (!isLocal) {
+      try {
+        const parsed = new URL(rawUrl);
+        parsed.searchParams.delete('sslmode');
+        connectionString = parsed.toString();
+      } catch {
+        connectionString = rawUrl;
+      }
+    }
 
     globalThis.__apPgPool = new Pool({
       connectionString,

@@ -237,8 +237,18 @@ async function main() {
 
   if (dbUrl) {
     const isLocal = dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1');
+    let connectionString = dbUrl;
+    if (!isLocal) {
+      try {
+        const parsed = new URL(dbUrl);
+        parsed.searchParams.delete('sslmode');
+        connectionString = parsed.toString();
+      } catch {
+        connectionString = dbUrl;
+      }
+    }
     pool = new Pool({
-      connectionString: dbUrl,
+      connectionString,
       max: 4,
       ssl: isLocal ? undefined : { rejectUnauthorized: false },
     });
