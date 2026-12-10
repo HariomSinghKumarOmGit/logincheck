@@ -146,6 +146,42 @@ export async function ensureSchema(): Promise<void> {
         values (1)
         on conflict (id) do nothing;
 
+        create table if not exists public.refill_monitor_state (
+          id integer primary key default 1 check (id = 1),
+          ids jsonb not null default '["22187128", "2338464"]'::jsonb,
+          amount integer not null default 1000,
+          interval_seconds integer not null default 60,
+          cloud_enabled boolean not null default true,
+          cycle_count integer not null default 0,
+          alert_count integer not null default 0,
+          last_cycle_at timestamptz,
+          next_cycle_at timestamptz,
+          last_source text,
+          last_error text,
+          latest_alert jsonb,
+          encrypted_storage_state text,
+          session_updated_at timestamptz,
+          updated_at timestamptz not null default now()
+        );
+
+        insert into public.refill_monitor_state (id)
+        values (1)
+        on conflict (id) do nothing;
+
+        create table if not exists public.refill_monitor_logs (
+          id uuid primary key default gen_random_uuid(),
+          cycle integer not null,
+          player_id text not null,
+          amount integer not null,
+          outcome text not null,
+          message text not null,
+          source text not null default 'local',
+          created_at timestamptz not null default now()
+        );
+
+        create index if not exists idx_refill_monitor_logs_created_at
+          on public.refill_monitor_logs(created_at desc);
+
         create index if not exists idx_profiles_role on public.profiles(role);
         create index if not exists idx_profiles_email on public.profiles(email);
         create index if not exists idx_monitored_accounts_user_id on public.monitored_accounts(user_id);

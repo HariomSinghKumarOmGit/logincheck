@@ -26,14 +26,13 @@ function getEncryptionKey(): Buffer {
 }
 
 /**
- * Encrypts sensitive account credentials at rest using AES-256-GCM.
+ * Encrypts an arbitrary UTF-8 string at rest using AES-256-GCM.
  */
-export function encryptCredentials(credentials: AccountCredentials): string {
+export function encryptText(plaintext: string): string {
   const key = getEncryptionKey();
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
 
-  const plaintext = JSON.stringify(credentials);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
 
@@ -42,14 +41,12 @@ export function encryptCredentials(credentials: AccountCredentials): string {
 }
 
 /**
- * Decrypts account credentials on the server only. Never expose output to client responses or logs.
+ * Decrypts a v1 AES-256-GCM payload on the server only.
  */
-export function decryptCredentials(payload: string | null | undefined): AccountCredentials | null {
-  if (!payload) return null;
-
+export function decryptText(payload: string): string {
   const parts = payload.split(':');
   if (parts.length !== 4 || parts[0] !== 'v1') {
-    throw new Error('Unsupported encrypted credential payload format.');
+    throw new Error('Unsupported encrypted payload format.');
   }
 
   const [, ivB64, tagB64, dataB64] = parts;
@@ -62,5 +59,20 @@ export function decryptCredentials(payload: string | null | undefined): AccountC
   decipher.setAuthTag(authTag);
 
   const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-  return JSON.parse(decrypted.toString('utf8')) as AccountCredentials;
+  return decrypted.toString('utf8');
+}
+
+/**
+ * Encrypts sensitive account credentials at rest using AES-256-GCM.
+ */
+export function encryptCredentials(credentials: AccountCredentials): string {
+  return encryptText(JSON.stringify(credentials));
+}
+
+/**
+ * Decrypts account credentials on the server only. Never expose output to client responses or logs.
+ */
+export function decryptCredentials(payload: string | null | undefined): AccountCredentials | null {
+  if (!payload) return null;
+  return JSON.parse(decryptText(payload)) as AccountCredentials;
 }

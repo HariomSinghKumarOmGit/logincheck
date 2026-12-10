@@ -1,0 +1,27 @@
+name: AccountPulse API Cron Monitor
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: accountpulse-api-cron
+  cancel-in-progress: false
+
+jobs:
+  trigger-cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call /api/cron/monitor
+        env:
+          APP_URL: ${{ secrets.APP_URL || vars.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          BASE_URL="${APP_URL:-https://logincheck-seven.vercel.app}"
+          if [ -z "${CRON_SECRET}" ]; then
+            echo "CRON_SECRET secret is not configured; skipping /api/cron/monitor call."
+            exit 0
+          fi
+          curl -fsSL -H "Authorization: Bearer ${CRON_SECRET}" "${BASE_URL%/}/api/cron/monitor"

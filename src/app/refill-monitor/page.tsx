@@ -5,16 +5,20 @@ import Link from 'next/link';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   Bell,
   CheckCircle2,
+  Cloud,
   Globe,
+  KeyRound,
+  Pause,
   Play,
+  RefreshCw,
+  Save,
   Square,
+  Upload,
   Volume2,
   VolumeX,
-  ArrowLeft,
-  Save,
-  Trash2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -30,6 +34,7 @@ interface CheckLogEntry {
   amount: number;
   outcome: CheckOutcome;
   message: string;
+  source?: string;
   timestamp: string;
 }
 
@@ -44,6 +49,12 @@ interface AlertEvent {
 interface MonitorSnapshot {
   supported?: boolean;
   unsupportedReason?: string | null;
+  dbConfigured?: boolean;
+  cloudEnabled?: boolean;
+  hasCloudSession?: boolean;
+  sessionUpdatedAt?: string | null;
+  githubDispatchConfigured?: boolean;
+  lastSource?: string | null;
   browserOpen: boolean;
   running: boolean;
   checkingNow: boolean;
@@ -74,7 +85,9 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 
 function playAlertChime(audioCtxRef: React.MutableRefObject<AudioContext | null>) {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
     if (!audioCtxRef.current) {
@@ -118,7 +131,6 @@ function fireBrowserNotification(title: string, body: string) {
       tag: `refill-alert-${Date.now()}`,
     });
   } catch {
-    // Fallback via service worker if direct Notification constructor is restricted
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker.ready.then((reg) => {
         void reg.showNotification(title, {
@@ -146,6 +158,8 @@ export default function RefillMonitorPage() {
   const [idsText, setIdsText] = React.useState('22187128\n2338464');
   const [amountInput, setAmountInput] = React.useState('1000');
   const [intervalInput, setIntervalInput] = React.useState('60');
+  const [sessionTokenInput, setSessionTokenInput] = React.useState('');
+  const [showSessionImport, setShowSessionImport] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [soundEnabled, setSoundEnabled] = React.useState(true);
   const [notifPermission, setNotifPermission] = React.useState<NotificationPermission>('default');
@@ -155,10 +169,19 @@ export default function RefillMonitorPage() {
   const audioCtxRef = React.useRef<AudioContext | null>(null);
   const lastHandledAlertIdRef = React.useRef<string | null>(null);
   const initializedInputsRef = React.useRef(false);
+  const inFlightRef = React.useRef(false);
+  const consecutiveErrorsRef = React.useRef(0);
+  const snapshotRef = React.useRef<MonitorSnapshot | null>(null);
+
+  React.useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
 
   const unlockAudio = React.useCallback(() => {
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       if (!audioCtxRef.current) {
         audioCtxRef.current = new AudioCtx();
@@ -172,13 +195,25 @@ export default function RefillMonitorPage() {
   }, []);
 
   const fetchSnapshot = React.useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12_000);
+
     try {
-      const res = await fetch('/api/refill-monitor', { cache: 'no-store' });
+      const res = await fetch('/api/refill-monitor', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
       if (!res.ok || !data) {
+        consecutiveErrorsRef.current += 1;
         setApiError(data?.error ?? `Monitor API returned HTTP ${res.status}.`);
         return;
       }
+
+      consecutiveErrorsRef.current = 0;
       setApiError(null);
       setSnapshot(data);
 
@@ -209,7 +244,11 @@ export default function RefillMonitorPage() {
         }
       }
     } catch {
-      setApiError('Unable to reach monitor API.');
+      consecutiveErrorsRef.current += 1;
+      setApiError('Unable to reach monitor API (request timed out or offline).');
+    } finally {
+      clearTimeout(timeoutId);
+      inFlightRef.current = false;
     }
   }, [soundEnabled]);
 
@@ -217,15 +256,46 @@ export default function RefillMonitorPage() {
     if (typeof window !== 'undefined' && 'Notification' in window) {
       queueMicrotask(() => setNotifPermission(Notification.permission));
     }
-    const initTimer = setTimeout(() => {
-      void fetchSnapshot();
-    }, 0);
-    const timer = setInterval(() => {
-      void fetchSnapshot();
-    }, 2000);
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const snap = snapshotRef.current;
+      const isActiveLocal = Boolean(snap?.running || snap?.checkingNow);
+      const baseDelay = isActiveLocal ? 2500 : 15000;
+      const backoffDelay =
+        consecutiveErrorsRef.current > 0
+          ? Math.min(30000, baseDelay * Math.pow(2, Math.min(2, consecutiveErrorsRef.current)))
+          : baseDelay;
+
+      pollTimer = setTimeout(async () => {
+        if (!cancelled && document.visibilityState !== 'hidden') {
+          await fetchSnapshot();
+        }
+        scheduleNext();
+      }, backoffDelay);
+    };
+
+    const init = async () => {
+      await fetchSnapshot();
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchSnapshot();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    void init();
+
     return () => {
-      clearTimeout(initTimer);
-      clearInterval(timer);
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [fetchSnapshot]);
 
@@ -279,13 +349,88 @@ export default function RefillMonitorPage() {
         setSnapshot(data);
         setFeedback({
           type: 'success',
-          text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring.',
+          text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring or Sync Session to Git Server.',
         });
       }
     } catch (err) {
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to open Chrome window.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncLocalSession = async () => {
+    unlockAudio();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor/browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_session' }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to sync login session (HTTP ${res.status}).`,
+        });
+      } else {
+        setSnapshot(data);
+        setFeedback({
+          type: 'success',
+          text: 'Encrypted 1win login session synced to Postgres! GitHub Actions cron will now use it automatically.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to sync session.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportSessionToken = async () => {
+    unlockAudio();
+    if (!sessionTokenInput.trim()) {
+      setFeedback({ type: 'error', text: 'Paste Playwright storageState JSON or base64 token first.' });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'import_session',
+          sessionToken: sessionTokenInput.trim(),
+        }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to import session (HTTP ${res.status}).`,
+        });
+      } else {
+        setSnapshot(data);
+        setSessionTokenInput('');
+        setShowSessionImport(false);
+        setFeedback({
+          type: 'success',
+          text: '1win session encrypted & saved to cloud database for GitHub Actions cron.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to import session.',
       });
     } finally {
       setBusy(false);
@@ -327,6 +472,83 @@ export default function RefillMonitorPage() {
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to save settings.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleCloudCron = async () => {
+    unlockAudio();
+    setBusy(true);
+    setFeedback(null);
+    const nextEnabled = !(snapshot?.cloudEnabled ?? true);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'set_cloud_enabled',
+          cloudEnabled: nextEnabled,
+        }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to update Git Cron status (HTTP ${res.status}).`,
+        });
+      } else {
+        setSnapshot(data);
+        setFeedback({
+          type: 'success',
+          text: nextEnabled
+            ? 'Git Server Cron enabled. Next scheduled GitHub Actions run will check all IDs.'
+            : 'Git Server Cron paused. Scheduled GitHub Actions runs will skip checks until re-enabled.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update Git Cron status.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTriggerGitHubRun = async () => {
+    unlockAudio();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'trigger_github' }),
+      });
+      const data = await parseJsonSafe<
+        MonitorSnapshot & { error?: string; dispatchResult?: { triggered: boolean; message: string } }
+      >(res);
+      if (data?.config) setSnapshot(data);
+      if (!res.ok || !data?.dispatchResult?.triggered) {
+        setFeedback({
+          type: 'error',
+          text:
+            data?.dispatchResult?.message ??
+            data?.error ??
+            `Unable to trigger GitHub Actions (HTTP ${res.status}).`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: data.dispatchResult.message,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to trigger GitHub Actions.',
       });
     } finally {
       setBusy(false);
@@ -440,11 +662,13 @@ export default function RefillMonitorPage() {
   const isRunning = snapshot?.running ?? false;
   const browserOpen = snapshot?.browserOpen ?? false;
   const isSupported = snapshot?.supported ?? true;
+  const cloudEnabled = snapshot?.cloudEnabled ?? true;
+  const hasCloudSession = snapshot?.hasCloudSession ?? false;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="border-b border-border bg-card">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 gap-3">
           <div className="flex items-center gap-3">
             <Link
               href="/"
@@ -462,38 +686,72 @@ export default function RefillMonitorPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap justify-end">
             <Badge
-              variant={browserOpen ? 'default' : 'secondary'}
-              className={browserOpen ? 'bg-emerald-600 text-white border-transparent' : ''}
+              variant={hasCloudSession ? 'default' : 'secondary'}
+              className={hasCloudSession ? 'bg-blue-600 text-white border-transparent' : ''}
             >
-              {browserOpen ? 'Chrome Open' : 'Chrome Closed'}
+              {hasCloudSession ? 'Session Synced' : 'No Cloud Session'}
             </Badge>
             <Badge
-              variant={isRunning ? 'default' : 'outline'}
-              className={isRunning ? 'bg-emerald-600 text-white border-transparent' : ''}
+              variant={cloudEnabled ? 'default' : 'outline'}
+              className={cloudEnabled ? 'bg-emerald-600 text-white border-transparent' : ''}
             >
-              {isRunning ? (snapshot?.checkingNow ? 'Checking...' : 'Running (1m loop)') : 'Stopped'}
+              {cloudEnabled ? 'Git Cron: Active' : 'Git Cron: Paused'}
             </Badge>
+            {isSupported && (
+              <>
+                <Badge
+                  variant={browserOpen ? 'default' : 'secondary'}
+                  className={browserOpen ? 'bg-emerald-600 text-white border-transparent' : ''}
+                >
+                  {browserOpen ? 'Chrome Open' : 'Chrome Closed'}
+                </Badge>
+                <Badge
+                  variant={isRunning ? 'default' : 'outline'}
+                  className={isRunning ? 'bg-emerald-600 text-white border-transparent' : ''}
+                >
+                  {isRunning ? (snapshot?.checkingNow ? 'Checking...' : 'Running (1m loop)') : 'Stopped'}
+                </Badge>
+              </>
+            )}
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
-        {snapshot?.supported === false && snapshot.unsupportedReason && (
-          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-start gap-2.5">
-            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+        {snapshot?.supported === false && (
+          <div className="rounded-xl border border-blue-500/40 bg-blue-500/10 px-4 py-3 text-sm text-blue-100 flex items-start gap-2.5">
+            <Cloud className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
             <div>
-              <div className="font-semibold text-amber-100">Local Desktop Required</div>
-              <p className="mt-0.5 text-amber-200/90">{snapshot.unsupportedReason}</p>
+              <div className="font-semibold text-blue-50">
+                Git Server Cron Mode (GitHub Actions + Postgres)
+              </div>
+              <p className="mt-0.5 text-blue-200/90">
+                Local Chrome GUI cannot run directly on Vercel serverless functions, so automated checks run on{' '}
+                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) on cron schedule.
+                IDs, amounts, and logs saved here sync automatically with GitHub Actions via Postgres.
+              </p>
             </div>
           </div>
         )}
 
         {apiError && (
-          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
-            <span>{apiError}</span>
+          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+              <span>{apiError}</span>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void fetchSnapshot()}
+              className="gap-1.5 shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry
+            </Button>
           </div>
         )}
 
@@ -527,43 +785,131 @@ export default function RefillMonitorPage() {
             <CardHeader>
               <CardTitle>Control Panel</CardTitle>
               <CardDescription>
-                Open Chrome, log in once to 1win.win, and run checks every 1 minute until stopped.
+                Configure IDs &amp; amount for both local Chrome and GitHub Actions cron runs.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="flex flex-col gap-2">
+              {isSupported && (
+                <div className="flex flex-col gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleOpenBrowser}
+                    disabled={busy}
+                    className="w-full justify-start gap-2"
+                  >
+                    <Globe className="h-4 w-4" />
+                    {browserOpen ? 'Focus Login Chrome Window' : 'Open Login Chrome Window'}
+                  </Button>
+
+                  {!isRunning ? (
+                    <Button
+                      type="button"
+                      onClick={handleStart}
+                      disabled={busy}
+                      className="w-full gap-2 bg-emerald-600 text-white hover:bg-emerald-700"
+                    >
+                      <Play className="h-4 w-4" />
+                      Start Local Monitoring
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      onClick={handleStop}
+                      disabled={busy}
+                      className="w-full gap-2"
+                    >
+                      <Square className="h-4 w-4" />
+                      Stop Local Monitoring
+                    </Button>
+                  )}
+
+                  {snapshot?.dbConfigured && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={handleSyncLocalSession}
+                      disabled={busy}
+                      className="w-full justify-start gap-2"
+                    >
+                      <Upload className="h-4 w-4" />
+                      Sync Login Session to Git Server
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {/* Git Server (GitHub Actions) Controls */}
+              <div className={`space-y-2 ${isSupported ? 'pt-2 border-t border-border' : ''}`}>
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>Git Server (GitHub Actions)</span>
+                  <span className="font-medium">
+                    {snapshot?.lastSource ? `Last: ${snapshot.lastSource}` : 'Ready'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant={cloudEnabled ? 'outline' : 'default'}
+                    size="sm"
+                    onClick={handleToggleCloudCron}
+                    disabled={busy || !snapshot?.dbConfigured}
+                    className="gap-1.5"
+                  >
+                    {cloudEnabled ? (
+                      <>
+                        <Pause className="h-3.5 w-3.5" />
+                        Pause Cron
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" />
+                        Resume Cron
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleTriggerGitHubRun}
+                    disabled={busy}
+                    className="gap-1.5"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    Run on Git
+                  </Button>
+                </div>
                 <Button
                   type="button"
-                  variant="outline"
-                  onClick={handleOpenBrowser}
-                  disabled={busy || !isSupported}
-                  className="w-full justify-start gap-2"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowSessionImport((v) => !v)}
+                  className="w-full justify-start gap-1.5 text-xs"
                 >
-                  <Globe className="h-4 w-4" />
-                  {browserOpen ? 'Focus Login Chrome Window' : 'Open Login Chrome Window'}
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {showSessionImport ? 'Hide Session Token Import' : 'Import 1win Session Token'}
                 </Button>
-
-                {!isRunning ? (
-                  <Button
-                    type="button"
-                    onClick={handleStart}
-                    disabled={busy || !isSupported}
-                    className="w-full gap-2 bg-emerald-600 text-white hover:bg-emerald-700"
-                  >
-                    <Play className="h-4 w-4" />
-                    Start Monitoring
-                  </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    onClick={handleStop}
-                    disabled={busy}
-                    className="w-full gap-2"
-                  >
-                    <Square className="h-4 w-4" />
-                    Stop Monitoring
-                  </Button>
+                {showSessionImport && (
+                  <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-2.5">
+                    <textarea
+                      rows={3}
+                      value={sessionTokenInput}
+                      onChange={(e) => setSessionTokenInput(e.target.value)}
+                      placeholder="Paste base64 or JSON from `npm run refill:export-session`"
+                      className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-ring"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleImportSessionToken}
+                      disabled={busy}
+                      className="w-full"
+                    >
+                      Save Encrypted Session
+                    </Button>
+                  </div>
                 )}
               </div>
 
@@ -691,10 +1037,10 @@ export default function RefillMonitorPage() {
               </Card>
               <Card>
                 <CardContent className="pt-5">
-                  <div className="text-xs text-muted-foreground">Next Cycle</div>
+                  <div className="text-xs text-muted-foreground">Last Run</div>
                   <div className="mt-1 text-sm font-medium">
-                    {snapshot?.nextCycleAt
-                      ? new Date(snapshot.nextCycleAt).toLocaleTimeString()
+                    {snapshot?.lastCycleAt
+                      ? new Date(snapshot.lastCycleAt).toLocaleTimeString()
                       : '—'}
                   </div>
                 </CardContent>
@@ -706,18 +1052,25 @@ export default function RefillMonitorPage() {
                 <div>
                   <CardTitle>Live Check Results</CardTitle>
                   <CardDescription>
-                    Notifies with sound on &ldquo;Cash limit exceeded&rdquo;; ignores &ldquo;User not allowed to make deposit&rdquo;.
+                    Notifies with sound &amp; Web Push on &ldquo;Cash limit exceeded&rdquo;; ignores &ldquo;User not allowed to make deposit&rdquo;.
                   </CardDescription>
                 </div>
-                {snapshot?.logs && snapshot.logs.length > 0 && (
-                  <Trash2 className="h-4 w-4 text-muted-foreground opacity-0" />
-                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void fetchSnapshot()}
+                  className="gap-1.5"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Refresh
+                </Button>
               </CardHeader>
               <CardContent>
                 {!snapshot?.logs || snapshot.logs.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-                    No checks run yet. Click <strong>Open Login Chrome Window</strong>, sign in to
-                    1win.win, and click <strong>Start Monitoring</strong>.
+                    No checks run yet. Sync your 1win session and let GitHub Actions cron run, or run locally with{' '}
+                    <strong>Open Login Chrome Window</strong> + <strong>Start Local Monitoring</strong>.
                   </div>
                 ) : (
                   <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
@@ -736,6 +1089,11 @@ export default function RefillMonitorPage() {
                             <span className="text-xs text-muted-foreground">
                               Cycle #{entry.cycle} · {entry.amount} NPR
                             </span>
+                            {entry.source && (
+                              <Badge variant="outline" className="text-[10px] uppercase">
+                                {entry.source}
+                              </Badge>
+                            )}
                             {renderOutcomeBadge(entry.outcome)}
                           </div>
                           <div className="text-xs text-muted-foreground">{entry.message}</div>

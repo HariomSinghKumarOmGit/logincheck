@@ -1,0 +1,68 @@
+name: 1win Refill Monitor Cron
+
+on:
+  schedule:
+    # GitHub Actions minimum cron interval is every 5 minutes
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      ids:
+        description: 'Optional player IDs override (comma-separated)'
+        required: false
+        type: string
+      amount:
+        description: 'Optional amount override (NPR)'
+        required: false
+        type: string
+      force_run:
+        description: 'Run even if paused in dashboard'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: refill-monitor-cron
+  cancel-in-progress: false
+
+jobs:
+  refill-monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium for Playwright
+        run: npx playwright-core install chromium --with-deps
+
+      - name: Run 1win Refill Monitor
+        env:
+          POSTGRES_URL: ${{ secrets.POSTGRES_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CREDENTIALS_ENCRYPTION_KEY: ${{ secrets.CREDENTIALS_ENCRYPTION_KEY }}
+          ONEWIN_STORAGE_STATE: ${{ secrets.ONEWIN_STORAGE_STATE }}
+          ONEWIN_LOGIN_EMAIL: ${{ secrets.ONEWIN_LOGIN_EMAIL }}
+          ONEWIN_LOGIN_PASSWORD: ${{ secrets.ONEWIN_LOGIN_PASSWORD }}
+          NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${{ secrets.NEXT_PUBLIC_VAPID_PUBLIC_KEY }}
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_DEFAULT_CHAT_ID: ${{ secrets.TELEGRAM_DEFAULT_CHAT_ID }}
+          REFILL_MONITOR_IDS: ${{ inputs.ids || vars.REFILL_MONITOR_IDS }}
+          REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1366x850x24" node scripts/refill-monitor-ci.mjs
+          else
+            node scripts/refill-monitor-ci.mjs
+          fi

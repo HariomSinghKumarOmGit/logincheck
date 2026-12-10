@@ -2,8 +2,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BrowserContext, Page } from 'playwright-core';
+import { isDatabaseConfigured } from '@/lib/db';
+import { TARGET_URL, checkSingleId } from './checker.mjs';
+import type { CheckOutcome } from './types';
+import {
+  dispatchRefillAlertNotifications,
+  getCloudRefillState,
+  recordCloudRefillLog,
+  saveCloudRefillConfig,
+  saveCloudRefillSession,
+  updateCloudRefillRunMeta,
+} from './store';
 
-export type CheckOutcome = 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED';
+export type { CheckOutcome };
 
 export interface CheckLogEntry {
   id: string;
@@ -12,6 +23,7 @@ export interface CheckLogEntry {
   amount: number;
   outcome: CheckOutcome;
   message: string;
+  source?: string;
   timestamp: string;
 }
 
@@ -32,6 +44,12 @@ export interface MonitorConfig {
 export interface MonitorSnapshot {
   supported: boolean;
   unsupportedReason: string | null;
+  dbConfigured: boolean;
+  cloudEnabled: boolean;
+  hasCloudSession: boolean;
+  sessionUpdatedAt: string | null;
+  githubDispatchConfigured: boolean;
+  lastSource: string | null;
   browserOpen: boolean;
   running: boolean;
   checkingNow: boolean;
@@ -63,7 +81,6 @@ interface InternalState {
   lastError: string | null;
 }
 
-const TARGET_URL = 'https://1win.win/home/refill';
 const MAX_LOGS = 150;
 
 function isServerlessRuntime(): boolean {
@@ -90,10 +107,22 @@ export function getAutomationSupport(): { supported: boolean; reason: string | n
     return {
       supported: false,
       reason:
-        'Chrome browser automation is unavailable on Vercel serverless hosting (no GUI display or persistent local Chrome session). Run this app locally (`npm run dev`) at http://localhost:3000/refill-monitor to open Chrome and run the monitor.',
+        'Local Chrome GUI is unavailable on Vercel serverless hosting. Use Git Server Cron (GitHub Actions) below to run checks automatically in the cloud, or run `npm run dev` locally at http://localhost:3000/refill-monitor.',
     };
   }
   return { supported: true, reason: null };
+}
+
+function getGitHubRepoSlug(): string | null {
+  if (process.env.GITHUB_REPOSITORY) return process.env.GITHUB_REPOSITORY;
+  if (process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG) {
+    return `${process.env.VERCEL_GIT_REPO_OWNER}/${process.env.VERCEL_GIT_REPO_SLUG}`;
+  }
+  return 'HariomSinghKumarOmGit/logincheck';
+}
+
+function isGitHubDispatchConfigured(): boolean {
+  return Boolean(process.env.GITHUB_TOKEN && getGitHubRepoSlug());
 }
 
 const CHROME_CANDIDATES = [
@@ -101,6 +130,7 @@ const CHROME_CANDIDATES = [
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/usr/bin/google-chrome',
   '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
 ];
 
 function findChromeExecutable(): string | undefined {
@@ -134,7 +164,7 @@ function loadSavedConfig(): MonitorConfig {
   };
 }
 
-function saveConfig(config: MonitorConfig): void {
+function saveLocalConfig(config: MonitorConfig): void {
   try {
     fs.writeFileSync(/*turbopackIgnore: true*/ getStateFile(), JSON.stringify(config, null, 2), 'utf-8');
   } catch {
@@ -168,7 +198,7 @@ function getState(): InternalState {
   return globalForMonitor.__refillMonitorState;
 }
 
-function pushLog(entry: Omit<CheckLogEntry, 'id' | 'timestamp'>): CheckLogEntry {
+function pushLocalLog(entry: Omit<CheckLogEntry, 'id' | 'timestamp'>): CheckLogEntry {
   const state = getState();
   const full: CheckLogEntry = {
     ...entry,
@@ -179,28 +209,68 @@ function pushLog(entry: Omit<CheckLogEntry, 'id' | 'timestamp'>): CheckLogEntry 
   return full;
 }
 
-export function getMonitorSnapshot(): MonitorSnapshot {
+export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
   const state = getState();
   const support = getAutomationSupport();
+  const dbConfigured = isDatabaseConfigured();
+  const cloud = dbConfigured ? await getCloudRefillState() : null;
+  const githubDispatchConfigured = isGitHubDispatchConfigured();
+
+  // In serverless/cloud mode (e.g. Vercel), serve persisted Postgres state from GitHub Actions runs
+  if (!support.supported) {
+    return {
+      supported: false,
+      unsupportedReason: support.reason,
+      dbConfigured,
+      cloudEnabled: cloud?.cloudEnabled ?? true,
+      hasCloudSession: cloud?.hasCloudSession ?? false,
+      sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
+      githubDispatchConfigured,
+      lastSource: cloud?.lastSource ?? null,
+      browserOpen: false,
+      running: false,
+      checkingNow: false,
+      currentPlayerId: null,
+      cycleCount: cloud?.cycleCount ?? 0,
+      lastCycleAt: cloud?.lastCycleAt ?? null,
+      nextCycleAt: cloud?.nextCycleAt ?? null,
+      config: cloud?.config ?? state.config,
+      latestAlert: cloud?.latestAlert ?? null,
+      alertCount: cloud?.alertCount ?? 0,
+      logs: cloud?.logs ?? [],
+      lastError: cloud?.lastError ?? null,
+    };
+  }
+
+  // On local desktop, prefer live in-memory loop state when active, falling back to cloud logs if empty
+  const useLocalLogs = state.logs.length > 0 || !cloud;
   return {
-    supported: support.supported,
-    unsupportedReason: support.reason,
+    supported: true,
+    unsupportedReason: null,
+    dbConfigured,
+    cloudEnabled: cloud?.cloudEnabled ?? true,
+    hasCloudSession: cloud?.hasCloudSession ?? false,
+    sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
+    githubDispatchConfigured,
+    lastSource: state.running ? 'local' : (cloud?.lastSource ?? 'local'),
     browserOpen: Boolean(state.context && state.page && !state.page.isClosed()),
     running: state.running,
     checkingNow: state.checkingNow,
     currentPlayerId: state.currentPlayerId,
-    cycleCount: state.cycleCount,
-    lastCycleAt: state.lastCycleAt,
-    nextCycleAt: state.nextCycleAt,
+    cycleCount: state.cycleCount > 0 ? state.cycleCount : (cloud?.cycleCount ?? 0),
+    lastCycleAt: state.lastCycleAt ?? cloud?.lastCycleAt ?? null,
+    nextCycleAt: state.nextCycleAt ?? cloud?.nextCycleAt ?? null,
     config: state.config,
-    latestAlert: state.latestAlert,
-    alertCount: state.alertCount,
-    logs: state.logs,
-    lastError: state.lastError,
+    latestAlert: state.latestAlert ?? cloud?.latestAlert ?? null,
+    alertCount: state.alertCount > 0 ? state.alertCount : (cloud?.alertCount ?? 0),
+    logs: useLocalLogs ? state.logs : (cloud?.logs ?? []),
+    lastError: state.lastError ?? cloud?.lastError ?? null,
   };
 }
 
-export function updateMonitorConfig(partial: Partial<MonitorConfig>): MonitorConfig {
+export async function updateMonitorConfig(
+  partial: Partial<MonitorConfig> & { cloudEnabled?: boolean }
+): Promise<MonitorConfig> {
   const state = getState();
   const nextIds = Array.isArray(partial.ids)
     ? Array.from(new Set(partial.ids.map((v) => v.trim()).filter(Boolean)))
@@ -223,7 +293,19 @@ export function updateMonitorConfig(partial: Partial<MonitorConfig>): MonitorCon
     amount: nextAmount,
     intervalSeconds: nextInterval,
   };
-  saveConfig(state.config);
+  saveLocalConfig(state.config);
+
+  if (isDatabaseConfigured()) {
+    await saveCloudRefillConfig({
+      ids: nextIds,
+      amount: nextAmount,
+      intervalSeconds: nextInterval,
+      cloudEnabled: partial.cloudEnabled,
+    }).catch((err) => {
+      console.error('[RefillMonitor] Failed to sync config to DB:', err);
+    });
+  }
+
   return state.config;
 }
 
@@ -287,7 +369,7 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
 }
 
 export async function closeLoginBrowser(): Promise<MonitorSnapshot> {
-  stopMonitorLoop();
+  await stopMonitorLoop();
   const state = getState();
   if (state.context) {
     await state.context.close().catch(() => {});
@@ -297,177 +379,87 @@ export async function closeLoginBrowser(): Promise<MonitorSnapshot> {
   return getMonitorSnapshot();
 }
 
-async function dismissModalIfOpen(page: Page): Promise<void> {
-  const cancelBtn = page.locator('button:has-text("Cancel")').first();
-  if (await cancelBtn.isVisible().catch(() => false)) {
-    await cancelBtn.click().catch(() => {});
-    await page.waitForTimeout(250);
-  }
-}
-
 /**
- * Reads any visible toast/notification positioned in the top-right corner of the viewport
- * (works regardless of browser window dimensions).
+ * Exports storageState from the local persistent Chrome profile and saves it encrypted in Postgres
+ * so GitHub Actions cron runs can reuse the authenticated 1win session.
  */
-async function readTopRightToast(page: Page, previousTexts: Set<string>): Promise<string | null> {
-  return page.evaluate((prevList) => {
-    const prev = new Set(prevList);
-    const vw = window.innerWidth;
-    const candidates: string[] = [];
-
-    const all = Array.from(document.querySelectorAll('div, section, aside, p, span'));
-    for (const el of all) {
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-        continue;
-      }
-
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 18) continue;
-
-      const isTopRight = rect.top >= -5 && rect.top <= 220 && rect.right >= vw * 0.55;
-      const isToastClass =
-        el.getAttribute('role') === 'alert' ||
-        /toast|notify|notification|alert|snackbar/i.test(String(el.className));
-
-      if (!isTopRight && !isToastClass) continue;
-
-      const text = (el as HTMLElement).innerText?.trim();
-      if (!text || text.length > 220) continue;
-
-      // Skip persistent page header elements in the top right (user profile, Home link)
-      if (/^Mr Khush/i.test(text) || /^ID \d+$/i.test(text) || text === 'Home') continue;
-
-      if (!prev.has(text)) {
-        candidates.push(text);
-      }
-    }
-
-    // Prefer exact known messages or shortest crisp toast text
-    for (const text of candidates) {
-      if (/cash limit exceeded|user not allowed|can't make deposit|cant make deposit/i.test(text)) {
-        return text;
-      }
-    }
-    return candidates[0] ?? null;
-  }, Array.from(previousTexts));
-}
-
-async function snapshotVisibleTopRightTexts(page: Page): Promise<Set<string>> {
-  const texts = await page.evaluate(() => {
-    const vw = window.innerWidth;
-    const found: string[] = [];
-    const all = Array.from(document.querySelectorAll('div, section, aside, p, span'));
-    for (const el of all) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 18) continue;
-      if (rect.top >= -5 && rect.top <= 220 && rect.right >= vw * 0.55) {
-        const text = (el as HTMLElement).innerText?.trim();
-        if (text && text.length <= 220) found.push(text);
-      }
-    }
-    return found;
-  });
-  return new Set(texts);
-}
-
-function classifyToastMessage(rawMessage: string): { outcome: CheckOutcome; normalized: string } {
-  const clean = rawMessage.replace(/\s+/g, ' ').trim();
-  const lower = clean.toLowerCase();
-
-  if (lower.includes('cash limit exceeded') || lower.includes('cash id limit')) {
-    return { outcome: 'ALERT', normalized: clean };
+export async function syncLocalSessionToCloud(): Promise<MonitorSnapshot> {
+  const support = getAutomationSupport();
+  if (!support.supported) {
+    throw new Error('Local Chrome profile is only available on desktop.');
+  }
+  if (!isDatabaseConfigured()) {
+    throw new Error('POSTGRES_URL / DATABASE_URL is required to sync session to cloud DB.');
   }
 
-  if (
-    lower.includes('user not allowed to make deposit') ||
-    lower.includes("can't make deposit") ||
-    lower.includes('cant make deposit')
-  ) {
-    return { outcome: 'IGNORED', normalized: clean };
+  const state = getState();
+  let tempContext: BrowserContext | null = null;
+  let context = state.context;
+
+  try {
+    if (!context) {
+      const { chromium } = await import('playwright-core');
+      const executablePath = findChromeExecutable();
+      tempContext = await chromium.launchPersistentContext(getProfileDir(), {
+        executablePath,
+        headless: true,
+      });
+      context = tempContext;
+    }
+
+    const storageState = await context.storageState();
+    await saveCloudRefillSession(JSON.stringify(storageState));
+    state.lastError = null;
+  } finally {
+    if (tempContext) {
+      await tempContext.close().catch(() => {});
+    }
   }
 
-  return { outcome: 'OTHER', normalized: clean };
+  return getMonitorSnapshot();
 }
 
-async function checkSingleId(
-  page: Page,
-  playerId: string,
-  amount: number
-): Promise<{ outcome: CheckOutcome; message: string }> {
-  if (page.url().includes('/login')) {
+export async function importCloudSession(rawSession: string): Promise<MonitorSnapshot> {
+  await saveCloudRefillSession(rawSession);
+  const state = getState();
+  state.lastError = null;
+  return getMonitorSnapshot();
+}
+
+export async function triggerGitHubMonitorRun(): Promise<{ triggered: boolean; message: string }> {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = getGitHubRepoSlug();
+  if (!token || !repo) {
     return {
-      outcome: 'AUTH_REQUIRED',
-      message: 'Session is on /login. Please sign in inside the Chrome window.',
+      triggered: false,
+      message:
+        'Set GITHUB_TOKEN (with actions:write permission) in Vercel environment variables to trigger GitHub Actions from this button, or run the workflow manually in GitHub Actions.',
     };
   }
 
-  if (!page.url().includes('/home/refill')) {
-    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(800);
-    if (page.url().includes('/login')) {
-      return {
-        outcome: 'AUTH_REQUIRED',
-        message: 'Redirected to /login. Please sign in inside the Chrome window.',
-      };
+  const branch = process.env.GITHUB_BRANCH || 'main';
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/actions/workflows/refill-monitor.yml/dispatches`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ref: branch }),
     }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`GitHub Actions dispatch failed (HTTP ${res.status}): ${errText || res.statusText}`);
   }
 
-  await dismissModalIfOpen(page);
-
-  // Step 1: Search ID
-  const idInput = page.locator('input[placeholder="Enter player ID"]').first();
-  await idInput.waitFor({ state: 'visible', timeout: 8000 });
-  await idInput.fill('');
-  await idInput.fill(playerId);
-
-  const searchBtn = page.locator('button:has-text("Search")').first();
-  await searchBtn.click();
-
-  // Wait briefly for player lookup to settle
-  await page.waitForTimeout(1200);
-  await searchBtn.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
-
-  // Step 2: Fill amount at bottom
-  const amountInput = page.locator('input[placeholder^="min 150"]').first();
-  await amountInput.waitFor({ state: 'visible', timeout: 8000 });
-  await amountInput.fill('');
-  await amountInput.fill(String(amount));
-
-  // Step 3: Click Replenish
-  const replenishBtn = page.locator('button:has-text("Replenish")').first();
-  await replenishBtn.waitFor({ state: 'visible', timeout: 5000 });
-  await replenishBtn.click();
-
-  // Step 4: Click Confirm in modal
-  const confirmBtn = page.locator('button:has-text("Confirm")').first();
-  await confirmBtn.waitFor({ state: 'visible', timeout: 6000 });
-
-  const prevTexts = await snapshotVisibleTopRightTexts(page);
-  await confirmBtn.click();
-
-  // Step 5: Poll top-right toast for up to 7 seconds
-  let toastText: string | null = null;
-  const deadline = Date.now() + 7000;
-  while (Date.now() < deadline) {
-    toastText = await readTopRightToast(page, prevTexts);
-    if (toastText) break;
-    await page.waitForTimeout(200);
-  }
-
-  await dismissModalIfOpen(page);
-
-  if (!toastText) {
-    return {
-      outcome: 'OTHER',
-      message: 'No top-right notification message detected within 7s.',
-    };
-  }
-
-  const classified = classifyToastMessage(toastText);
   return {
-    outcome: classified.outcome,
-    message: classified.normalized,
+    triggered: true,
+    message: `Triggered GitHub Actions workflow on ${repo} (${branch}). Results will appear here in ~30-60s.`,
   };
 }
 
@@ -477,7 +469,7 @@ async function runCycle(): Promise<void> {
 
   if (!state.page || state.page.isClosed()) {
     state.running = false;
-    state.lastError = 'Chrome window is not open. Click "Open Login Browser" first.';
+    state.lastError = 'Chrome window is not open. Click "Open Login Chrome Window" first.';
     return;
   }
 
@@ -500,12 +492,21 @@ async function runCycle(): Promise<void> {
 
       try {
         const result = await checkSingleId(state.page, playerId, state.config.amount);
-        pushLog({
+        pushLocalLog({
           cycle,
           playerId,
           amount: state.config.amount,
           outcome: result.outcome,
           message: result.message,
+          source: 'local',
+        });
+        await recordCloudRefillLog({
+          cycle,
+          playerId,
+          amount: state.config.amount,
+          outcome: result.outcome,
+          message: result.message,
+          source: 'local',
         });
 
         if (result.outcome === 'ALERT') {
@@ -517,6 +518,7 @@ async function runCycle(): Promise<void> {
             message: result.message,
             timestamp: new Date().toISOString(),
           };
+          await dispatchRefillAlertNotifications(state.latestAlert);
         }
 
         if (result.outcome === 'AUTH_REQUIRED') {
@@ -525,16 +527,24 @@ async function runCycle(): Promise<void> {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unexpected check error';
-        pushLog({
+        pushLocalLog({
           cycle,
           playerId,
           amount: state.config.amount,
           outcome: 'ERROR',
           message: msg,
+          source: 'local',
+        });
+        await recordCloudRefillLog({
+          cycle,
+          playerId,
+          amount: state.config.amount,
+          outcome: 'ERROR',
+          message: msg,
+          source: 'local',
         });
       }
 
-      // Small pause between IDs so toasts don't overlap
       if (state.running) {
         await state.page.waitForTimeout(1000).catch(() => {});
       }
@@ -553,6 +563,16 @@ async function runCycle(): Promise<void> {
     } else {
       state.nextCycleAt = null;
     }
+
+    await updateCloudRefillRunMeta({
+      cycleCount: state.cycleCount,
+      alertCount: state.alertCount,
+      lastCycleAt: state.lastCycleAt,
+      nextCycleAt: state.nextCycleAt,
+      lastSource: 'local',
+      lastError: state.lastError,
+      latestAlert: state.latestAlert,
+    });
   }
 }
 
@@ -586,7 +606,7 @@ export async function startMonitorLoop(): Promise<MonitorSnapshot> {
   return getMonitorSnapshot();
 }
 
-export function stopMonitorLoop(): MonitorSnapshot {
+export async function stopMonitorLoop(): Promise<MonitorSnapshot> {
   const state = getState();
   state.running = false;
   state.nextCycleAt = null;

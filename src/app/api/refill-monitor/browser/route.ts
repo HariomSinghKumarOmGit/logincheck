@@ -4,11 +4,15 @@ import {
   getAutomationSupport,
   getMonitorSnapshot,
   openLoginBrowser,
+  syncLocalSessionToCloud,
 } from '@/lib/refill-monitor/runner';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = (await req.json().catch(() => ({}))) as { action?: 'open' | 'close' };
+    const body = (await req.json().catch(() => ({}))) as {
+      action?: 'open' | 'close' | 'sync_session';
+    };
+
     if (body.action === 'close') {
       const snapshot = await closeLoginBrowser();
       return NextResponse.json(snapshot);
@@ -17,9 +21,14 @@ export async function POST(req: NextRequest) {
     const support = getAutomationSupport();
     if (!support.supported) {
       return NextResponse.json(
-        { ...getMonitorSnapshot(), error: support.reason ?? 'Browser automation is unavailable.' },
+        { ...(await getMonitorSnapshot()), error: support.reason ?? 'Browser automation is unavailable.' },
         { status: 400 }
       );
+    }
+
+    if (body.action === 'sync_session') {
+      const snapshot = await syncLocalSessionToCloud();
+      return NextResponse.json(snapshot);
     }
 
     const snapshot = await openLoginBrowser();
