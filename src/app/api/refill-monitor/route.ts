@@ -1,21 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  clearMonitorCredentials,
   getAutomationSupport,
   getMonitorSnapshot,
   importCloudSession,
+  loginWithMonitorCredentials,
+  saveMonitorCredentials,
   startMonitorLoop,
   stopMonitorLoop,
   triggerGitHubMonitorRun,
   updateMonitorConfig,
 } from '@/lib/refill-monitor/runner';
 
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
+
 export async function GET() {
   try {
     const snapshot = await getMonitorSnapshot();
-    return NextResponse.json(snapshot);
+    return NextResponse.json(snapshot, { headers: NO_CACHE_HEADERS });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to load monitor snapshot';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: message }, { status: 500, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -26,6 +33,9 @@ export async function POST(req: NextRequest) {
         | 'update_config'
         | 'set_cloud_enabled'
         | 'import_session'
+        | 'save_credentials'
+        | 'login_credentials'
+        | 'clear_credentials'
         | 'trigger_github'
         | 'start'
         | 'stop';
@@ -34,6 +44,8 @@ export async function POST(req: NextRequest) {
       intervalSeconds?: number;
       cloudEnabled?: boolean;
       sessionToken?: string;
+      loginId?: string;
+      password?: string;
     };
 
     if (
@@ -56,6 +68,37 @@ export async function POST(req: NextRequest) {
       }
       const snapshot = await importCloudSession(body.sessionToken);
       return NextResponse.json(snapshot);
+    }
+
+    if (body.action === 'save_credentials') {
+      if (!body.loginId?.trim() || !body.password) {
+        return NextResponse.json(
+          { error: '1win email/login ID and password are required.' },
+          { status: 400 }
+        );
+      }
+      const snapshot = await saveMonitorCredentials({
+        loginId: body.loginId.trim(),
+        password: body.password,
+      });
+      return NextResponse.json(snapshot);
+    }
+
+    if (body.action === 'clear_credentials') {
+      const snapshot = await clearMonitorCredentials();
+      return NextResponse.json(snapshot);
+    }
+
+    if (body.action === 'login_credentials') {
+      const result = await loginWithMonitorCredentials({
+        loginId: body.loginId,
+        password: body.password,
+      });
+      return NextResponse.json({
+        ...result.snapshot,
+        loggedInLocally: result.loggedInLocally,
+        dispatchResult: result.dispatchResult,
+      });
     }
 
     if (body.action === 'trigger_github') {

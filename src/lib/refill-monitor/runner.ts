@@ -3,13 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import type { BrowserContext, Page } from 'playwright-core';
 import { isDatabaseConfigured } from '@/lib/db';
-import { TARGET_URL, checkSingleId } from './checker.mjs';
+import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry } from './checker.mjs';
 import type { CheckOutcome } from './types';
 import {
+  clearCloudRefillCredentials,
   dispatchRefillAlertNotifications,
+  getCloudRefillCredentials,
   getCloudRefillState,
+  maskLoginId,
   recordCloudRefillLog,
   saveCloudRefillConfig,
+  saveCloudRefillCredentials,
   saveCloudRefillSession,
   updateCloudRefillRunMeta,
 } from './store';
@@ -48,6 +52,9 @@ export interface MonitorSnapshot {
   cloudEnabled: boolean;
   hasCloudSession: boolean;
   sessionUpdatedAt: string | null;
+  hasCloudCredentials: boolean;
+  loginHint: string | null;
+  credentialsUpdatedAt: string | null;
   githubDispatchConfigured: boolean;
   lastSource: string | null;
   browserOpen: boolean;
@@ -79,6 +86,7 @@ interface InternalState {
   alertCount: number;
   logs: CheckLogEntry[];
   lastError: string | null;
+  localCredentials: { loginId: string; password: string } | null;
 }
 
 const MAX_LOGS = 150;
@@ -193,6 +201,7 @@ function getState(): InternalState {
       alertCount: 0,
       logs: [],
       lastError: null,
+      localCredentials: null,
     };
   }
   return globalForMonitor.__refillMonitorState;
@@ -225,6 +234,9 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
       cloudEnabled: cloud?.cloudEnabled ?? true,
       hasCloudSession: cloud?.hasCloudSession ?? false,
       sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
+      hasCloudCredentials: cloud?.hasCloudCredentials ?? false,
+      loginHint: cloud?.loginHint ?? null,
+      credentialsUpdatedAt: cloud?.credentialsUpdatedAt ?? null,
       githubDispatchConfigured,
       lastSource: cloud?.lastSource ?? null,
       browserOpen: false,
@@ -251,6 +263,11 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
     cloudEnabled: cloud?.cloudEnabled ?? true,
     hasCloudSession: cloud?.hasCloudSession ?? false,
     sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
+    hasCloudCredentials: Boolean(cloud?.hasCloudCredentials || state.localCredentials),
+    loginHint:
+      cloud?.loginHint ??
+      (state.localCredentials ? maskLoginId(state.localCredentials.loginId) : null),
+    credentialsUpdatedAt: cloud?.credentialsUpdatedAt ?? null,
     githubDispatchConfigured,
     lastSource: state.running ? 'local' : (cloud?.lastSource ?? 'local'),
     browserOpen: Boolean(state.context && state.page && !state.page.isClosed()),
@@ -426,7 +443,129 @@ export async function importCloudSession(rawSession: string): Promise<MonitorSna
   return getMonitorSnapshot();
 }
 
-export async function triggerGitHubMonitorRun(): Promise<{ triggered: boolean; message: string }> {
+async function resolveMonitorCredentials(): Promise<{ loginId: string; password: string } | null> {
+  const state = getState();
+  if (state.localCredentials?.loginId && state.localCredentials?.password) {
+    return state.localCredentials;
+  }
+  if (isDatabaseConfigured()) {
+    const dbCreds = await getCloudRefillCredentials();
+    if (dbCreds) return dbCreds;
+  }
+  const envEmail = process.env.ONEWIN_LOGIN_EMAIL?.trim();
+  const envPassword = process.env.ONEWIN_LOGIN_PASSWORD;
+  if (envEmail && envPassword) {
+    return { loginId: envEmail, password: envPassword };
+  }
+  return null;
+}
+
+export async function saveMonitorCredentials(input: {
+  loginId: string;
+  password: string;
+}): Promise<MonitorSnapshot> {
+  const loginId = input.loginId.trim();
+  const password = input.password;
+  if (!loginId || !password) {
+    throw new Error('Both 1win email/login ID and password are required.');
+  }
+
+  const state = getState();
+  state.localCredentials = { loginId, password };
+  state.lastError = null;
+
+  if (isDatabaseConfigured()) {
+    await saveCloudRefillCredentials({ loginId, password });
+  }
+
+  return getMonitorSnapshot();
+}
+
+export async function clearMonitorCredentials(): Promise<MonitorSnapshot> {
+  const state = getState();
+  state.localCredentials = null;
+  if (isDatabaseConfigured()) {
+    await clearCloudRefillCredentials();
+  }
+  return getMonitorSnapshot();
+}
+
+export async function loginWithMonitorCredentials(input?: {
+  loginId?: string;
+  password?: string;
+}): Promise<{
+  snapshot: MonitorSnapshot;
+  loggedInLocally: boolean;
+  dispatchResult: { triggered: boolean; message: string } | null;
+}> {
+  if (input?.loginId?.trim() && input?.password) {
+    await saveMonitorCredentials({
+      loginId: input.loginId.trim(),
+      password: input.password,
+    });
+  }
+
+  const creds = await resolveMonitorCredentials();
+  if (!creds) {
+    throw new Error('Enter your 1win email/login ID and password first.');
+  }
+
+  const support = getAutomationSupport();
+  if (!support.supported) {
+    const dispatchResult = await triggerGitHubMonitorRun({ forceRun: true });
+    return {
+      snapshot: await getMonitorSnapshot(),
+      loggedInLocally: false,
+      dispatchResult,
+    };
+  }
+
+  const state = getState();
+  if (!state.context || !state.page || state.page.isClosed()) {
+    await openLoginBrowser();
+  }
+
+  const page = state.page;
+  if (!page || page.isClosed()) {
+    throw new Error('Unable to open Chrome window for 1win login.');
+  }
+
+  await page.bringToFront().catch(() => {});
+  await gotoWithRetry(page, TARGET_URL);
+  await page.waitForTimeout(1200);
+
+  if (page.url().includes('/login')) {
+    const loginRes = await attemptCredentialLogin(page, creds.loginId, creds.password);
+    if (!loginRes.ok) {
+      const reason = loginRes.reason || '1win login failed on /login.';
+      state.lastError = reason;
+      if (isDatabaseConfigured()) {
+        await updateCloudRefillRunMeta({ lastError: reason });
+      }
+      throw new Error(reason);
+    }
+  }
+
+  if (isDatabaseConfigured() && state.context) {
+    const storageState = await state.context.storageState();
+    await saveCloudRefillSession(JSON.stringify(storageState));
+  }
+
+  state.lastError = null;
+  if (isDatabaseConfigured()) {
+    await updateCloudRefillRunMeta({ lastError: null });
+  }
+
+  return {
+    snapshot: await getMonitorSnapshot(),
+    loggedInLocally: true,
+    dispatchResult: null,
+  };
+}
+
+export async function triggerGitHubMonitorRun(options?: {
+  forceRun?: boolean;
+}): Promise<{ triggered: boolean; message: string }> {
   const token = process.env.GITHUB_TOKEN;
   const repo = getGitHubRepoSlug();
   if (!token || !repo) {
@@ -449,7 +588,10 @@ export async function triggerGitHubMonitorRun(): Promise<{ triggered: boolean; m
     },
     body: JSON.stringify({
       ref: branch,
-      inputs: { loop_duration_seconds: '840' },
+      inputs: {
+        loop_duration_seconds: '840',
+        ...(options?.forceRun ? { force_run: true } : {}),
+      },
     }),
   };
 
@@ -495,6 +637,7 @@ async function runCycle(): Promise<void> {
   state.lastError = null;
   state.cycleCount += 1;
   const cycle = state.cycleCount;
+  const creds = await resolveMonitorCredentials().catch(() => null);
 
   try {
     for (let idx = 0; idx < ids.length; idx += 1) {
@@ -503,7 +646,17 @@ async function runCycle(): Promise<void> {
       state.currentPlayerId = playerId;
 
       try {
-        const result = await checkSingleId(state.page, playerId, state.config.amount);
+        const result = await checkSingleId(state.page, playerId, state.config.amount, {
+          loginEmail: creds?.loginId,
+          loginPassword: creds?.password,
+        });
+
+        if (result.reauthenticated && isDatabaseConfigured() && state.context) {
+          const freshState = await state.context.storageState().catch(() => null);
+          if (freshState) {
+            await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+          }
+        }
         pushLocalLog({
           cycle,
           playerId,

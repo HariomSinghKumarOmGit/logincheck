@@ -17,16 +17,19 @@ export async function GET() {
     );
 
     const settings = res.rows[0];
-    return NextResponse.json({
-      ok: true,
-      status: settings?.is_paused ? 'paused' : 'healthy',
-      monitoring: settings ?? null,
-      timestamp: new Date().toISOString(),
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        status: settings?.is_paused ? 'paused' : 'healthy',
+        monitoring: settings ?? null,
+        timestamp: new Date().toISOString(),
+      },
+      { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
   } catch (err) {
     return NextResponse.json(
       { ok: false, status: 'down', error: err instanceof Error ? err.message : 'Unknown error' },
-      { status: 500 }
+      { status: 500, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
     );
   }
 }

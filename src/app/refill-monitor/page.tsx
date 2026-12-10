@@ -10,17 +10,22 @@ import {
   BellOff,
   CheckCircle2,
   Cloud,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
   Lock,
+  LogIn,
   Pause,
   Play,
   RefreshCw,
   Save,
   Square,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
+  WifiOff,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -63,6 +68,9 @@ interface MonitorSnapshot {
   cloudEnabled?: boolean;
   hasCloudSession?: boolean;
   sessionUpdatedAt?: string | null;
+  hasCloudCredentials?: boolean;
+  loginHint?: string | null;
+  credentialsUpdatedAt?: string | null;
   githubDispatchConfigured?: boolean;
   lastSource?: string | null;
   browserOpen: boolean;
@@ -180,6 +188,10 @@ export default function RefillMonitorPage() {
   const [intervalInput, setIntervalInput] = React.useState('60');
   const [sessionTokenInput, setSessionTokenInput] = React.useState('');
   const [showSessionImport, setShowSessionImport] = React.useState(false);
+  const [loginIdInput, setLoginIdInput] = React.useState('');
+  const [loginPasswordInput, setLoginPasswordInput] = React.useState('');
+  const [showPassword, setShowPassword] = React.useState(false);
+  const [isBrowserOffline, setIsBrowserOffline] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [soundEnabled, setSoundEnabled] = React.useState(true);
   const [notifPermission, setNotifPermission] = React.useState<NotificationPermission>('default');
@@ -196,6 +208,7 @@ export default function RefillMonitorPage() {
   const snapshotRef = React.useRef<MonitorSnapshot | null>(null);
   const pushStatusRef = React.useRef<PushStatusResult | null>(null);
   const soundEnabledRef = React.useRef(true);
+  const loginInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     snapshotRef.current = snapshot;
@@ -248,28 +261,81 @@ export default function RefillMonitorPage() {
     }
   }, []);
 
-  const fetchSnapshot = React.useCallback(async () => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
+  const applySnapshot = React.useCallback((data: MonitorSnapshot) => {
+    consecutiveErrorsRef.current = 0;
+    setIsBrowserOffline(false);
+    setApiError(null);
+    setSnapshot(data);
+  }, []);
 
+  const fetchSnapshotOnce = React.useCallback(async (timeoutMs: number) => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12_000);
-
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch('/api/refill-monitor', {
         cache: 'no-store',
         signal: controller.signal,
       });
       const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      return { res, data };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }, []);
+
+  const fetchSnapshot = React.useCallback(async () => {
+    if (inFlightRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsBrowserOffline(true);
+      setApiError('Browser is offline. Waiting for internet connection...');
+      return;
+    }
+
+    inFlightRef.current = true;
+    try {
+      let attempt: { res: Response; data: (MonitorSnapshot & { error?: string }) | null } | null = null;
+      let lastErr: unknown = null;
+
+      for (let i = 0; i < 2; i += 1) {
+        try {
+          attempt = await fetchSnapshotOnce(20_000);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            break;
+          }
+          if (i === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+          }
+        }
+      }
+
+      if (lastErr || !attempt) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setIsBrowserOffline(true);
+          setApiError('Browser is offline. Waiting for internet connection...');
+          return;
+        }
+        consecutiveErrorsRef.current += 1;
+        const isAbort = lastErr instanceof Error && lastErr.name === 'AbortError';
+        setApiError(
+          isAbort
+            ? 'Monitor API timed out (server waking up). Retrying automatically...'
+            : 'Unable to reach monitor API right now. Retrying automatically...'
+        );
+        return;
+      }
+
+      const { res, data } = attempt;
       if (!res.ok || !data) {
         consecutiveErrorsRef.current += 1;
         setApiError(data?.error ?? `Monitor API returned HTTP ${res.status}.`);
         return;
       }
 
-      consecutiveErrorsRef.current = 0;
-      setApiError(null);
-      setSnapshot(data);
+      applySnapshot(data);
 
       if (!initializedInputsRef.current) {
         initializedInputsRef.current = true;
@@ -288,34 +354,43 @@ export default function RefillMonitorPage() {
         lastHandledAlertIdRef.current = data.latestAlert.alertId;
 
         if (!isFirstLoad) {
-          if (soundEnabled) {
+          if (soundEnabledRef.current) {
             playAlertChime(audioCtxRef);
           }
           if (!pushStatusRef.current?.isSubscribed) {
+            const lowerMsg = data.latestAlert.message.toLowerCase();
+            const isLowCash =
+              lowerMsg.includes('insufficient') ||
+              lowerMsg.includes('not enough') ||
+              lowerMsg.includes('low balance') ||
+              lowerMsg.includes('less cash') ||
+              lowerMsg.includes('available balance');
             fireBrowserNotification(
-              `Cash Limit Exceeded — ID ${data.latestAlert.playerId}`,
+              isLowCash
+                ? `Low Profile Cash (Ready) — ID ${data.latestAlert.playerId}`
+                : `Cash Limit Exceeded — ID ${data.latestAlert.playerId}`,
               `Amount: ${data.latestAlert.amount} NPR — "${data.latestAlert.message}"`,
               `refill-alert-${data.latestAlert.alertId}`
             );
           }
         }
       }
-    } catch {
-      consecutiveErrorsRef.current += 1;
-      setApiError('Unable to reach monitor API (request timed out or offline).');
     } finally {
-      clearTimeout(timeoutId);
       inFlightRef.current = false;
     }
-  }, [soundEnabled]);
+  }, [applySnapshot, fetchSnapshotOnce]);
 
   React.useEffect(() => {
     queueMicrotask(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setIsBrowserOffline(true);
+      }
       void refreshPushState();
     });
 
     let cancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let resumeTimer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleNext = () => {
       if (cancelled) return;
@@ -342,8 +417,23 @@ export default function RefillMonitorPage() {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void fetchSnapshot();
+        if (resumeTimer) clearTimeout(resumeTimer);
+        resumeTimer = setTimeout(() => {
+          if (!cancelled) void fetchSnapshot();
+        }, 350);
       }
+    };
+
+    const handleOnline = () => {
+      setIsBrowserOffline(false);
+      consecutiveErrorsRef.current = 0;
+      setApiError(null);
+      void fetchSnapshot();
+    };
+
+    const handleOffline = () => {
+      setIsBrowserOffline(true);
+      setApiError('Browser is offline. Waiting for internet connection...');
     };
 
     const handleSwMessage = (event: MessageEvent) => {
@@ -356,6 +446,8 @@ export default function RefillMonitorPage() {
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', handleSwMessage);
     }
@@ -364,7 +456,10 @@ export default function RefillMonitorPage() {
     return () => {
       cancelled = true;
       if (pollTimer) clearTimeout(pollTimer);
+      if (resumeTimer) clearTimeout(resumeTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
@@ -498,7 +593,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to open Chrome window (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({
           type: 'success',
           text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring or Sync Session to Git Server.',
@@ -531,7 +626,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to sync login session (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({
           type: 'success',
           text: 'Encrypted 1win login session synced to Postgres! GitHub Actions cron will now use it automatically.',
@@ -571,7 +666,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to import session (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setSessionTokenInput('');
         setShowSessionImport(false);
         setFeedback({
@@ -583,6 +678,171 @@ export default function RefillMonitorPage() {
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to import session.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveCredentials = async () => {
+    unlockAudio();
+    if (!loginIdInput.trim() || !loginPasswordInput) {
+      setFeedback({
+        type: 'error',
+        text: 'Enter both your 1win email/login ID and password.',
+      });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_credentials',
+          loginId: loginIdInput.trim(),
+          password: loginPasswordInput,
+        }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to save credentials (HTTP ${res.status}).`,
+        });
+      } else {
+        applySnapshot(data);
+        setLoginPasswordInput('');
+        setFeedback({
+          type: 'success',
+          text: data.dbConfigured
+            ? 'Encrypted 1win login credentials saved to Postgres! Auto-login will run if session expires.'
+            : '1win credentials saved for this local session.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save credentials.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoginWithCredentials = async () => {
+    unlockAudio();
+    const hasInputs = Boolean(loginIdInput.trim() && loginPasswordInput);
+    const hasSaved = Boolean(snapshot?.hasCloudCredentials);
+    if (!hasInputs && !hasSaved) {
+      setFeedback({
+        type: 'error',
+        text: 'Enter your 1win email/login ID and password first.',
+      });
+      loginInputRef.current?.focus();
+      loginInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    if ((loginIdInput.trim() && !loginPasswordInput) || (!loginIdInput.trim() && loginPasswordInput)) {
+      setFeedback({
+        type: 'error',
+        text: 'Enter both email/login ID and password, or leave both blank to use saved credentials.',
+      });
+      return;
+    }
+
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'login_credentials',
+          ...(hasInputs
+            ? { loginId: loginIdInput.trim(), password: loginPasswordInput }
+            : {}),
+        }),
+      });
+      const data = await parseJsonSafe<
+        MonitorSnapshot & {
+          error?: string;
+          loggedInLocally?: boolean;
+          dispatchResult?: { triggered: boolean; message: string } | null;
+        }
+      >(res);
+
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `1win login failed (HTTP ${res.status}).`,
+        });
+        return;
+      }
+
+      applySnapshot(data);
+      setLoginPasswordInput('');
+
+      if (data.loggedInLocally) {
+        setFeedback({
+          type: 'success',
+          text: data.dbConfigured
+            ? 'Logged into 1win in Chrome and synced fresh encrypted session to Postgres!'
+            : 'Logged into 1win in local Chrome!',
+        });
+      } else if (data.dispatchResult) {
+        setFeedback({
+          type: data.dispatchResult.triggered ? 'success' : 'error',
+          text: data.dispatchResult.triggered
+            ? `Credentials saved & triggered Git Server login: ${data.dispatchResult.message}`
+            : `Credentials saved in Postgres, but Git dispatch failed: ${data.dispatchResult.message}`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: '1win login completed.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to log in with credentials.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearCredentials = async () => {
+    unlockAudio();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'clear_credentials' }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to clear credentials (HTTP ${res.status}).`,
+        });
+      } else {
+        applySnapshot(data);
+        setLoginIdInput('');
+        setLoginPasswordInput('');
+        setFeedback({
+          type: 'success',
+          text: 'Stored 1win login credentials cleared.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to clear credentials.',
       });
     } finally {
       setBusy(false);
@@ -614,7 +874,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to save settings (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({
           type: 'success',
           text: `Saved ${ids.length} player ID(s), amount ${amount} NPR, every ${intervalSeconds}s.`,
@@ -651,7 +911,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to update Git Cron status (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({
           type: 'success',
           text: nextEnabled
@@ -682,7 +942,7 @@ export default function RefillMonitorPage() {
       const data = await parseJsonSafe<
         MonitorSnapshot & { error?: string; dispatchResult?: { triggered: boolean; message: string } }
       >(res);
-      if (data?.config) setSnapshot(data);
+      if (data?.config) applySnapshot(data);
       if (!res.ok || !data?.dispatchResult?.triggered) {
         setFeedback({
           type: 'error',
@@ -742,7 +1002,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to start monitoring (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({
           type: 'success',
           text: 'Monitoring started. Running continuously until you click Stop.',
@@ -774,7 +1034,7 @@ export default function RefillMonitorPage() {
           text: data?.error ?? `Failed to stop monitoring (HTTP ${res.status}).`,
         });
       } else {
-        setSnapshot(data);
+        applySnapshot(data);
         setFeedback({ type: 'success', text: 'Monitoring stopped.' });
       }
     } catch (err) {
@@ -792,11 +1052,11 @@ export default function RefillMonitorPage() {
       case 'ALERT':
         return (
           <Badge className="bg-emerald-600 text-white border-transparent">
-            CASH LIMIT EXCEEDED (ALERT)
+            ALERT (LIMIT / LOW CASH)
           </Badge>
         );
       case 'IGNORED':
-        return <Badge variant="secondary">IGNORED (NOT ALLOWED)</Badge>;
+        return <Badge variant="secondary">IGNORED (CAN&apos;T DEPOSIT)</Badge>;
       case 'AUTH_REQUIRED':
         return (
           <Badge className="bg-amber-500/20 text-amber-400 border-amber-500/30">
@@ -819,6 +1079,11 @@ export default function RefillMonitorPage() {
   const isSupported = snapshot?.supported ?? true;
   const cloudEnabled = snapshot?.cloudEnabled ?? true;
   const hasCloudSession = snapshot?.hasCloudSession ?? false;
+  const hasCloudCredentials = snapshot?.hasCloudCredentials ?? false;
+  const isAuthError = Boolean(
+    snapshot?.lastError &&
+      /\/login|session|unauthorized|unauthenticated|credential|auth/i.test(snapshot.lastError)
+  );
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -842,11 +1107,23 @@ export default function RefillMonitorPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap justify-end">
+            {isBrowserOffline && (
+              <Badge className="gap-1 bg-red-600 text-white border-transparent">
+                <WifiOff className="h-3 w-3" />
+                Offline
+              </Badge>
+            )}
             <Badge
               variant={hasCloudSession ? 'default' : 'secondary'}
               className={hasCloudSession ? 'bg-blue-600 text-white border-transparent' : ''}
             >
               {hasCloudSession ? 'Session Synced' : 'No Cloud Session'}
+            </Badge>
+            <Badge
+              variant={hasCloudCredentials ? 'default' : 'secondary'}
+              className={hasCloudCredentials ? 'bg-emerald-600 text-white border-transparent' : ''}
+            >
+              {hasCloudCredentials ? 'Login Saved' : 'No Saved Login'}
             </Badge>
             <Badge
               variant={cloudEnabled ? 'default' : 'outline'}
@@ -932,9 +1209,25 @@ export default function RefillMonitorPage() {
         )}
 
         {snapshot?.lastError && (
-          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-            <span>{snapshot.lastError}</span>
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>{snapshot.lastError}</span>
+            </div>
+            {isAuthError && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void handleLoginWithCredentials()}
+                disabled={busy}
+                className="gap-1.5 bg-amber-500 text-black hover:bg-amber-400 shrink-0"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                {hasCloudCredentials || (loginIdInput.trim() && loginPasswordInput)
+                  ? 'Re-Login to 1win Now'
+                  : 'Enter 1win Login'}
+              </Button>
+            )}
           </div>
         )}
 
@@ -1071,34 +1364,104 @@ export default function RefillMonitorPage() {
                   </div>
                 )}
 
-                <div className="space-y-2 rounded-lg border border-dashed border-border bg-muted/20 p-2.5 opacity-80">
+                <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                       <Lock className="h-3.5 w-3.5 text-muted-foreground" />
                       1win Login Credentials
                     </span>
-                    <Badge variant="secondary" className="text-[10px]">
-                      Coming soon
+                    <Badge
+                      variant={hasCloudCredentials ? 'default' : 'secondary'}
+                      className={`text-[10px] ${
+                        hasCloudCredentials ? 'bg-emerald-600 text-white border-transparent' : ''
+                      }`}
+                    >
+                      {hasCloudCredentials ? 'Saved' : 'Not Saved'}
                     </Badge>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
-                    Save encrypted 1win email &amp; password directly in Postgres for Git Server runs.
+                    {hasCloudCredentials && snapshot?.loginHint
+                      ? `Encrypted credentials saved for ${snapshot.loginHint}. Auto-relogins if 1win session expires.`
+                      : 'Save encrypted 1win email & password in Postgres so you can log in right here and auto-relogin if session expires.'}
                   </p>
                   <Input
-                    type="email"
-                    disabled
-                    placeholder="1win email or login ID"
+                    ref={loginInputRef}
+                    type="text"
+                    autoComplete="username"
+                    value={loginIdInput}
+                    onChange={(e) => setLoginIdInput(e.target.value)}
+                    placeholder={
+                      snapshot?.loginHint
+                        ? `Saved (${snapshot.loginHint}) — enter to update`
+                        : '1win email or login ID'
+                    }
                     className="h-8 text-xs"
                   />
-                  <Input
-                    type="password"
-                    disabled
-                    placeholder="1win password"
-                    className="h-8 text-xs"
-                  />
-                  <Button type="button" size="sm" variant="secondary" disabled className="w-full">
-                    Save Encrypted Credentials (Coming soon)
+                  <div className="relative">
+                    <Input
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={loginPasswordInput}
+                      onChange={(e) => setLoginPasswordInput(e.target.value)}
+                      placeholder={
+                        hasCloudCredentials
+                          ? '•••••••• (saved) — enter to update'
+                          : '1win password'
+                      }
+                      className="h-8 pr-8 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => void handleLoginWithCredentials()}
+                    disabled={busy}
+                    className="w-full gap-1.5 bg-emerald-600 text-white hover:bg-emerald-700"
+                  >
+                    <LogIn className="h-3.5 w-3.5" />
+                    {loginIdInput.trim() && loginPasswordInput
+                      ? 'Save & Login to 1win'
+                      : hasCloudCredentials
+                        ? 'Login to 1win Now'
+                        : 'Save & Login to 1win'}
                   </Button>
+                  <div className="flex gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleSaveCredentials()}
+                      disabled={busy || !loginIdInput.trim() || !loginPasswordInput}
+                      className="flex-1 text-xs"
+                    >
+                      Save Only
+                    </Button>
+                    {hasCloudCredentials && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleClearCredentials()}
+                        disabled={busy}
+                        className="gap-1 text-xs text-red-400 hover:text-red-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Clear
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1271,7 +1634,7 @@ export default function RefillMonitorPage() {
                 <div>
                   <CardTitle>Live Check Results</CardTitle>
                   <CardDescription>
-                    Notifies with sound &amp; Web Push on &ldquo;Cash limit exceeded&rdquo;; ignores &ldquo;User not allowed to make deposit&rdquo;.
+                    Alerts with sound &amp; Web Push on &ldquo;Cash limit exceeded&rdquo; or low profile cash (&ldquo;Insufficient funds&rdquo; / &ldquo;Not enough balance&rdquo;); ignores &ldquo;User not allowed to make deposit&rdquo;.
                   </CardDescription>
                 </div>
                 <Button

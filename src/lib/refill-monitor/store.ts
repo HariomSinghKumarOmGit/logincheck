@@ -1,5 +1,5 @@
 import { dbQuery, isDatabaseConfigured } from '@/lib/db';
-import { encryptText } from '@/lib/crypto';
+import { decryptText, encryptText } from '@/lib/crypto';
 import { sendWebPushToAllEnabled } from '@/lib/notifications/push';
 import { optionalChannels } from '@/lib/notifications/channels';
 import type { CheckOutcome } from './types';
@@ -34,6 +34,9 @@ export interface CloudRefillSnapshot {
   cloudEnabled: boolean;
   hasCloudSession: boolean;
   sessionUpdatedAt: string | null;
+  hasCloudCredentials: boolean;
+  loginHint: string | null;
+  credentialsUpdatedAt: string | null;
   lastSource: string | null;
   cycleCount: number;
   alertCount: number;
@@ -43,6 +46,22 @@ export interface CloudRefillSnapshot {
   latestAlert: StoredRefillAlert | null;
   config: StoredRefillConfig;
   logs: StoredRefillLog[];
+}
+
+export function maskLoginId(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '***';
+  const atIdx = clean.indexOf('@');
+  if (atIdx > 0) {
+    const local = clean.slice(0, atIdx);
+    const domain = clean.slice(atIdx);
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***${domain}`;
+  }
+  if (clean.length <= 4) {
+    return `${clean.slice(0, 1)}***`;
+  }
+  return `${clean.slice(0, 2)}***${clean.slice(-2)}`;
 }
 
 const DEFAULT_CONFIG: StoredRefillConfig = {
@@ -70,6 +89,9 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
         latest_alert: StoredRefillAlert | null;
         encrypted_storage_state: string | null;
         session_updated_at: string | null;
+        encrypted_login_credentials: string | null;
+        login_hint: string | null;
+        credentials_updated_at: string | null;
       }>(`select * from public.refill_monitor_state where id = 1 limit 1`),
       dbQuery<{
         id: string;
@@ -98,6 +120,11 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
       cloudEnabled: row?.cloud_enabled ?? true,
       hasCloudSession: Boolean(row?.encrypted_storage_state),
       sessionUpdatedAt: row?.session_updated_at ? new Date(row.session_updated_at).toISOString() : null,
+      hasCloudCredentials: Boolean(row?.encrypted_login_credentials),
+      loginHint: row?.login_hint ?? null,
+      credentialsUpdatedAt: row?.credentials_updated_at
+        ? new Date(row.credentials_updated_at).toISOString()
+        : null,
       lastSource: row?.last_source ?? null,
       cycleCount: row?.cycle_count ?? 0,
       alertCount: row?.alert_count ?? 0,
@@ -213,6 +240,76 @@ export async function clearCloudRefillSession(): Promise<void> {
   );
 }
 
+export async function saveCloudRefillCredentials(input: {
+  loginId: string;
+  password: string;
+}): Promise<{ loginHint: string }> {
+  if (!isDatabaseConfigured()) {
+    throw new Error('Database is not configured (set POSTGRES_URL or DATABASE_URL).');
+  }
+
+  const loginId = input.loginId.trim();
+  const password = input.password;
+  if (!loginId || !password) {
+    throw new Error('Both 1win email/login ID and password are required.');
+  }
+
+  const encrypted = encryptText(JSON.stringify({ loginId, password }));
+  const loginHint = maskLoginId(loginId);
+
+  await dbQuery(
+    `update public.refill_monitor_state
+     set encrypted_login_credentials = $1,
+         login_hint = $2,
+         credentials_updated_at = now(),
+         last_error = null,
+         updated_at = now()
+     where id = 1`,
+    [encrypted, loginHint]
+  );
+
+  return { loginHint };
+}
+
+export async function getCloudRefillCredentials(): Promise<{
+  loginId: string;
+  password: string;
+} | null> {
+  if (!isDatabaseConfigured()) return null;
+
+  try {
+    const res = await dbQuery<{ encrypted_login_credentials: string | null }>(
+      `select encrypted_login_credentials from public.refill_monitor_state where id = 1 limit 1`
+    );
+    const payload = res.rows[0]?.encrypted_login_credentials;
+    if (!payload) return null;
+
+    const decrypted = decryptText(payload);
+    const parsed = JSON.parse(decrypted) as { loginId?: unknown; password?: unknown };
+    if (typeof parsed.loginId !== 'string' || typeof parsed.password !== 'string') {
+      return null;
+    }
+    if (!parsed.loginId.trim() || !parsed.password) return null;
+
+    return { loginId: parsed.loginId.trim(), password: parsed.password };
+  } catch (err) {
+    console.error('[RefillMonitorStore] Failed to decrypt stored 1win credentials:', err);
+    return null;
+  }
+}
+
+export async function clearCloudRefillCredentials(): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  await dbQuery(
+    `update public.refill_monitor_state
+     set encrypted_login_credentials = null,
+         login_hint = null,
+         credentials_updated_at = null,
+         updated_at = now()
+     where id = 1`
+  );
+}
+
 export async function recordCloudRefillLog(entry: {
   cycle: number;
   playerId: string;
@@ -289,8 +386,22 @@ export async function updateCloudRefillRunMeta(meta: {
   }
 }
 
+export function formatRefillAlertTitle(alert: Pick<StoredRefillAlert, 'playerId' | 'message'>): string {
+  const lower = alert.message.toLowerCase();
+  if (
+    lower.includes('insufficient') ||
+    lower.includes('not enough') ||
+    lower.includes('low balance') ||
+    lower.includes('less cash') ||
+    lower.includes('available balance')
+  ) {
+    return `Low Profile Cash (Ready) — ID ${alert.playerId}`;
+  }
+  return `Cash Limit Exceeded — ID ${alert.playerId}`;
+}
+
 export async function dispatchRefillAlertNotifications(alert: StoredRefillAlert): Promise<void> {
-  const title = `Cash Limit Exceeded — ID ${alert.playerId}`;
+  const title = formatRefillAlertTitle(alert);
   const body = `Amount: ${alert.amount} NPR — "${alert.message}"`;
 
   try {

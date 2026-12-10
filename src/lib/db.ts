@@ -47,7 +47,14 @@ export function getPool(): Pool {
     globalThis.__apPgPool = new Pool({
       connectionString,
       max: 10,
+      connectionTimeoutMillis: 8000,
+      idleTimeoutMillis: 20000,
+      query_timeout: 15000,
+      keepAlive: true,
       ssl: isLocal ? undefined : { rejectUnauthorized: false },
+    });
+    globalThis.__apPgPool.on('error', (err) => {
+      console.error('[DB] Unexpected idle pool client error:', err);
     });
   }
   return globalThis.__apPgPool;
@@ -195,8 +202,15 @@ export async function ensureSchema(): Promise<void> {
           latest_alert jsonb,
           encrypted_storage_state text,
           session_updated_at timestamptz,
+          encrypted_login_credentials text,
+          login_hint text,
+          credentials_updated_at timestamptz,
           updated_at timestamptz not null default now()
         );
+
+        alter table public.refill_monitor_state add column if not exists encrypted_login_credentials text;
+        alter table public.refill_monitor_state add column if not exists login_hint text;
+        alter table public.refill_monitor_state add column if not exists credentials_updated_at timestamptz;
 
         insert into public.refill_monitor_state (id)
         values (1)

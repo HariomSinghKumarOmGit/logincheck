@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { chromium } from 'playwright-core';
 import { sendNotification, setVapidDetails } from 'web-push';
-import { TARGET_URL, checkSingleId } from '../src/lib/refill-monitor/checker.mjs';
+import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry } from '../src/lib/refill-monitor/checker.mjs';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -100,8 +100,15 @@ async function ensureRefillTables(pool) {
       latest_alert jsonb,
       encrypted_storage_state text,
       session_updated_at timestamptz,
+      encrypted_login_credentials text,
+      login_hint text,
+      credentials_updated_at timestamptz,
       updated_at timestamptz not null default now()
     );
+
+    alter table public.refill_monitor_state add column if not exists encrypted_login_credentials text;
+    alter table public.refill_monitor_state add column if not exists login_hint text;
+    alter table public.refill_monitor_state add column if not exists credentials_updated_at timestamptz;
 
     insert into public.refill_monitor_state (id)
     values (1)
@@ -133,8 +140,22 @@ function normalizeVapidSubject(raw) {
   return trimmed.includes('@') ? `mailto:${trimmed}` : 'mailto:admin@example.com';
 }
 
+function formatAlertTitle(alert) {
+  const lower = String(alert.message || '').toLowerCase();
+  if (
+    lower.includes('insufficient') ||
+    lower.includes('not enough') ||
+    lower.includes('low balance') ||
+    lower.includes('less cash') ||
+    lower.includes('available balance')
+  ) {
+    return `Low Profile Cash (Ready) — ID ${alert.playerId}`;
+  }
+  return `Cash Limit Exceeded — ID ${alert.playerId}`;
+}
+
 async function sendAlerts(pool, alert) {
-  const title = `Cash Limit Exceeded — ID ${alert.playerId}`;
+  const title = formatAlertTitle(alert);
   const body = `Amount: ${alert.amount} NPR — "${alert.message}"`;
 
   // 1. Web Push (if VAPID keys + DB configured)
@@ -345,6 +366,32 @@ function resolveMonitorConfig(dbRow, localFileConfig) {
   return { ids, amount, intervalSeconds };
 }
 
+function resolveStoredCredentials(dbRow) {
+  if (dbRow?.encrypted_login_credentials) {
+    try {
+      const decrypted = decryptText(dbRow.encrypted_login_credentials);
+      if (decrypted) {
+        const parsed = JSON.parse(decrypted);
+        if (typeof parsed?.loginId === 'string' && typeof parsed?.password === 'string') {
+          const loginId = parsed.loginId.trim();
+          if (loginId && parsed.password) {
+            return { loginEmail: loginId, loginPassword: parsed.password };
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[RefillMonitor CI] Failed to decrypt stored 1win credentials:',
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+  return {
+    loginEmail: (process.env.ONEWIN_LOGIN_EMAIL || '').trim(),
+    loginPassword: process.env.ONEWIN_LOGIN_PASSWORD || '',
+  };
+}
+
 async function main() {
   const dbUrl = getDbConnectionString();
   let pool = null;
@@ -399,8 +446,7 @@ async function main() {
         if (decrypted) storageState = parseStorageState(decrypted);
       }
 
-      const loginEmail = process.env.ONEWIN_LOGIN_EMAIL || '';
-      const loginPassword = process.env.ONEWIN_LOGIN_PASSWORD || '';
+      let { loginEmail, loginPassword } = resolveStoredCredentials(dbRow);
       const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
       let cycle = dbRow?.cycle_count ?? 0;
       let alertCount = dbRow?.alert_count ?? 0;
@@ -410,7 +456,7 @@ async function main() {
       if (!storageState && (!loginEmail || !loginPassword)) {
         cycle += 1;
         const msg =
-          'No 1win login session found. Run `npm run refill:export-session` locally or sync your session in /refill-monitor, or set ONEWIN_STORAGE_STATE in GitHub Secrets.';
+          'No 1win login session or credentials found. Save your 1win credentials or sync a session in /refill-monitor.';
         console.warn(`[RefillMonitor CI] ${msg}`);
         if (pool) {
           await pool.query(
@@ -448,11 +494,51 @@ async function main() {
         viewport: { width: 1366, height: 850 },
       });
       const page = await context.newPage();
-      await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await gotoWithRetry(page, TARGET_URL);
       await page.waitForTimeout(1500);
 
       let authenticated = !page.url().includes('/login');
       const wasInitiallyUnauthenticated = !authenticated;
+
+      if (!authenticated && loginEmail && loginPassword) {
+        console.log('[RefillMonitor CI] Session missing or expired; logging in with saved 1win credentials...');
+        const loginRes = await attemptCredentialLogin(page, loginEmail, loginPassword);
+        if (loginRes.ok) {
+          authenticated = true;
+          await persistStorageState(pool, context);
+          if (pool) {
+            await pool.query(
+              `update public.refill_monitor_state set last_error = null, updated_at = now() where id = 1`
+            );
+          }
+          console.log('[RefillMonitor CI] Credential login succeeded; refreshed encrypted session in Postgres.');
+        } else {
+          const authMsg =
+            loginRes.reason ||
+            '1win credential login failed on /login. Check your saved credentials or sync a fresh session.';
+          cycle += 1;
+          console.warn(`[RefillMonitor CI] ${authMsg}`);
+          if (pool) {
+            await pool.query(
+              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+               values ($1, $2, $3, $4, $5, $6)`,
+              [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', authMsg, 'github-actions']
+            );
+            await pool.query(
+              `update public.refill_monitor_state
+               set cycle_count = $1,
+                   last_cycle_at = now(),
+                   last_source = 'github-actions',
+                   last_error = $2,
+                   updated_at = now()
+               where id = 1`,
+              [cycle, authMsg]
+            );
+          }
+          appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${authMsg}`);
+          return;
+        }
+      }
       const loopStartedAtMs = Date.now();
       let iteration = 0;
 
@@ -467,6 +553,7 @@ async function main() {
             break;
           }
           ({ ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig));
+          ({ loginEmail, loginPassword } = resolveStoredCredentials(dbRow));
           cycle = dbRow?.cycle_count ?? cycle;
           alertCount = dbRow?.alert_count ?? alertCount;
           latestAlert = dbRow?.latest_alert ?? latestAlert;
@@ -517,7 +604,10 @@ async function main() {
               break;
             }
 
-            if (!authenticated && !page.url().includes('/login')) {
+            if (result.reauthenticated) {
+              authenticated = true;
+              await persistStorageState(pool, context);
+            } else if (!authenticated && !page.url().includes('/login')) {
               authenticated = true;
               if (wasInitiallyUnauthenticated) {
                 await persistStorageState(pool, context);
@@ -602,7 +692,7 @@ async function main() {
 
       if (process.env.SELF_CHAIN === 'true' && loopDurationSeconds > 0 && authenticated) {
         let enabledNow = true;
-        if (pool && !forceRun) {
+        if (pool) {
           const checkRes = await pool
             .query(`select cloud_enabled from public.refill_monitor_state where id = 1 limit 1`)
             .catch(() => ({ rows: [] }));

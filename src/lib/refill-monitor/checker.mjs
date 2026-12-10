@@ -1,5 +1,32 @@
 export const TARGET_URL = 'https://1win.win/home/refill';
 
+const KNOWN_RESULT_REGEX =
+  /cash limit exceeded|cash id limit|cash limit|insufficient funds|insufficient balance|insufficient cash|insufficient money|not enough funds|not enough balance|not enough cash|not enough money|low balance|less cash|exceeds available balance|exceeds balance|balance is insufficient|user not allowed|not allowed to make deposit|not allowed to deposit|can't make deposit|cant make deposit|cannot make deposit|can not make deposit|deposit is not allowed|deposit not allowed|deposit prohibited|deposit is prohibited|deposits are disabled|deposit disabled|user cannot deposit|unable to make deposit|unable to deposit|replenish is not allowed|replenish not allowed|user not found|player not found|user is blocked|player is blocked|unauthorized|unauthenticated|session expired|token expired|invalid token/i;
+
+function isLoginUrl(url) {
+  return String(url || '').toLowerCase().includes('/login');
+}
+
+/**
+ * Navigates to a target URL with a single retry on transient network errors.
+ * @param {import('playwright-core').Page} page
+ * @param {string} url
+ */
+export async function gotoWithRetry(page, url) {
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const transient =
+      /ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|Timeout/i.test(
+        msg
+      );
+    if (!transient) throw err;
+    await page.waitForTimeout(1500);
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  }
+}
+
 /**
  * Dismisses any open refill confirmation modal if visible.
  * @param {import('playwright-core').Page} page
@@ -13,20 +40,228 @@ export async function dismissModalIfOpen(page) {
 }
 
 /**
- * Reads any visible toast/notification positioned in the top-right corner of the viewport.
+ * Installs a DOM MutationObserver and WeakSet snapshot before clicking an action,
+ * so newly added or updated leaf toast nodes are captured without picking up stale
+ * lingering toasts or merging multiple stacked toasts together.
  * @param {import('playwright-core').Page} page
- * @param {Set<string>} previousTexts
+ */
+export async function beginToastCapture(page) {
+  await page.evaluate(() => {
+    const win = /** @type {any} */ (window);
+    if (win.__refillToastObserver) {
+      try {
+        win.__refillToastObserver.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+
+    const seen = new WeakSet();
+    document.querySelectorAll('*').forEach((el) => {
+      const style = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.opacity !== '0' &&
+        rect.width > 0 &&
+        rect.height > 0;
+      if (visible) {
+        seen.add(el);
+      }
+    });
+    win.__refillSeenEls = seen;
+    win.__refillObservedToasts = [];
+
+    const initialAlertTexts = new Map();
+    document
+      .querySelectorAll(
+        '[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="alert" i], [class*="snackbar" i]'
+      )
+      .forEach((el) => {
+        initialAlertTexts.set(el, (el.textContent || '').replace(/\s+/g, ' ').trim());
+      });
+    win.__refillInitialAlertTexts = initialAlertTexts;
+
+    const isExcluded = (el) => {
+      if (!(el instanceof Element)) return true;
+      if (el.closest('[role="dialog"], [aria-modal="true"]')) return true;
+      if (
+        el.closest('header, nav') &&
+        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i]')
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const isHeaderNoise = (text) =>
+      !text ||
+      text.length > 220 ||
+      /^Mr Khush/i.test(text) ||
+      /^ID \d+$/i.test(text) ||
+      /^Home$/i.test(text) ||
+      /^NPR\s*[\d,.\s]+$/i.test(text) ||
+      /do you really want to fund/i.test(text);
+
+    const extractLeafMessages = (root) => {
+      if (!(root instanceof Element) || isExcluded(root)) return [];
+      const nodes = [root, ...Array.from(root.querySelectorAll('div, section, aside, p, span, li'))];
+      const items = [];
+      for (const el of nodes) {
+        if (isExcluded(el)) continue;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 30 || rect.height < 14) continue;
+        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (isHeaderNoise(text)) continue;
+        items.push({ el, text, area: rect.width * rect.height });
+      }
+      if (items.length === 0) return [];
+      items.sort((a, b) => a.area - b.area);
+      const chosen = [];
+      for (const item of items) {
+        const containsSmaller = chosen.some((c) => item.el.contains(c.el) && c.text !== item.text);
+        if (!containsSmaller) {
+          chosen.push(item);
+        }
+      }
+      return chosen.map((c) => c.text);
+    };
+
+    const looksLikeToastContainer = (el) => {
+      if (!(el instanceof Element)) return false;
+      const role = el.getAttribute('role') || '';
+      const cls = String(el.className || '');
+      if (
+        role === 'alert' ||
+        role === 'status' ||
+        /toast|notify|notification|alert|snackbar|message/i.test(cls)
+      ) {
+        return true;
+      }
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (rect.width >= 40 && rect.width <= vw * 0.55 && rect.height >= 16) {
+        const topArea = rect.top >= -10 && rect.top <= 340 && rect.right >= vw * 0.45;
+        const bottomRight = rect.bottom <= vh + 10 && rect.top >= vh * 0.55 && rect.right >= vw * 0.55;
+        if (topArea || bottomRight) return true;
+      }
+      return Boolean(
+        el.querySelector(
+          '[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="snackbar" i]'
+        )
+      );
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          for (const node of m.addedNodes) {
+            if (!(node instanceof Element) || isExcluded(node)) continue;
+            if (!looksLikeToastContainer(node)) continue;
+            for (const msg of extractLeafMessages(node)) {
+              win.__refillObservedToasts.push(msg);
+            }
+          }
+        } else if (m.type === 'characterData') {
+          const parent = m.target.parentElement;
+          if (!parent || isExcluded(parent)) continue;
+          const host =
+            parent.closest(
+              '[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="alert" i], [class*="snackbar" i]'
+            ) || parent;
+          if (!looksLikeToastContainer(host)) continue;
+          const current = (host.textContent || '').replace(/\s+/g, ' ').trim();
+          const prev = win.__refillInitialAlertTexts.get(host);
+          if (current && current !== prev && !isHeaderNoise(current)) {
+            for (const msg of extractLeafMessages(host)) {
+              win.__refillObservedToasts.push(msg);
+            }
+          }
+        }
+      }
+    });
+
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    win.__refillToastObserver = observer;
+  });
+}
+
+/**
+ * Disconnects the toast MutationObserver on the page.
+ * @param {import('playwright-core').Page} page
+ */
+export async function endToastCapture(page) {
+  await page
+    .evaluate(() => {
+      const win = /** @type {any} */ (window);
+      if (win.__refillToastObserver) {
+        win.__refillToastObserver.disconnect();
+        win.__refillToastObserver = null;
+      }
+    })
+    .catch(() => {});
+}
+
+/**
+ * Picks the best toast candidate from an array of strings, prioritizing known 1win outcomes.
+ * @param {string[]} candidates
+ * @returns {string | null}
+ */
+function pickBestToastMessage(candidates) {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of candidates) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    unique.push(clean);
+  }
+  if (unique.length === 0) return null;
+
+  // Prefer the most recent candidate that matches a known outcome regex
+  for (let i = unique.length - 1; i >= 0; i -= 1) {
+    if (KNOWN_RESULT_REGEX.test(unique[i])) {
+      return unique[i];
+    }
+  }
+  return unique[unique.length - 1];
+}
+
+/**
+ * Reads any newly appeared toast/notification since beginToastCapture().
+ * @param {import('playwright-core').Page} page
  * @returns {Promise<string | null>}
  */
-export async function readTopRightToast(page, previousTexts) {
-  return page.evaluate((prevList) => {
-    const prev = new Set(prevList);
-    const vw = window.innerWidth;
-    const candidates = [];
+export async function readCapturedToast(page) {
+  const candidates = await page.evaluate(() => {
+    const win = /** @type {any} */ (window);
+    const observed = Array.isArray(win.__refillObservedToasts)
+      ? [...win.__refillObservedToasts]
+      : [];
+    const seenEls = win.__refillSeenEls instanceof WeakSet ? win.__refillSeenEls : new WeakSet();
 
-    const all = Array.from(document.querySelectorAll('div, section, aside, p, span'));
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const domItems = [];
+
+    const all = Array.from(document.querySelectorAll('div, section, aside, p, span, li'));
     for (const el of all) {
+      if (seenEls.has(el)) continue;
       if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+      if (
+        el.closest('header, nav') &&
+        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i]')
+      ) {
+        continue;
+      }
 
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
@@ -34,86 +269,206 @@ export async function readTopRightToast(page, previousTexts) {
       }
 
       const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 18 || rect.width > vw * 0.45) continue;
+      if (rect.width < 30 || rect.height < 14 || rect.width > vw * 0.55) continue;
 
       const isTopRight =
-        rect.top >= -5 &&
-        rect.top <= 220 &&
-        rect.left >= vw * 0.5 &&
-        rect.right >= vw * 0.65;
+        rect.top >= -10 && rect.top <= 340 && rect.left >= vw * 0.45 && rect.right >= vw * 0.6;
+      const isTopCenter =
+        rect.top >= -10 && rect.top <= 160 && rect.left >= vw * 0.2 && rect.right <= vw * 0.85;
+      const isBottomRight =
+        rect.bottom <= vh + 10 && rect.top >= vh * 0.55 && rect.right >= vw * 0.55;
       const isToastClass =
         el.getAttribute('role') === 'alert' ||
+        el.getAttribute('role') === 'status' ||
         /toast|notify|notification|alert|snackbar/i.test(String(el.className));
 
-      if (!isTopRight && !isToastClass) continue;
+      if (!isTopRight && !isTopCenter && !isBottomRight && !isToastClass) continue;
 
-      const text = el.innerText?.trim();
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
       if (!text || text.length > 220) continue;
-
-      // Skip persistent page header elements and confirmation modal text
       if (
         /^Mr Khush/i.test(text) ||
         /^ID \d+$/i.test(text) ||
-        text === 'Home' ||
+        /^Home$/i.test(text) ||
+        /^NPR\s*[\d,.\s]+$/i.test(text) ||
         /do you really want to fund/i.test(text)
       ) {
         continue;
       }
 
-      if (!prev.has(text)) {
-        candidates.push(text);
+      domItems.push({ el, text, area: rect.width * rect.height });
+    }
+
+    domItems.sort((a, b) => a.area - b.area);
+    const chosenDom = [];
+    for (const item of domItems) {
+      const containsSmaller = chosenDom.some((c) => item.el.contains(c.el) && c.text !== item.text);
+      if (!containsSmaller) {
+        chosenDom.push(item);
       }
     }
 
-    for (const text of candidates) {
-      if (/cash limit exceeded|user not allowed|can't make deposit|cant make deposit/i.test(text)) {
-        return text;
-      }
-    }
-    return candidates[0] ?? null;
-  }, Array.from(previousTexts));
-}
-
-/**
- * Captures current top-right text nodes before triggering an action so new toasts can be detected.
- * @param {import('playwright-core').Page} page
- * @returns {Promise<Set<string>>}
- */
-export async function snapshotVisibleTopRightTexts(page) {
-  const texts = await page.evaluate(() => {
-    const vw = window.innerWidth;
-    const found = [];
-    const all = Array.from(document.querySelectorAll('div, section, aside, p, span'));
-    for (const el of all) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 18) continue;
-      if (rect.top >= -5 && rect.top <= 220 && rect.right >= vw * 0.55) {
-        const text = el.innerText?.trim();
-        if (text && text.length <= 220) found.push(text);
-      }
-    }
-    return found;
+    return [...observed, ...chosenDom.map((c) => c.text)];
   });
-  return new Set(texts);
+
+  return pickBestToastMessage(candidates);
 }
 
 /**
- * Classifies a 1win refill toast message into monitor outcomes.
+ * Reads any inline validation or form error message visible on the refill/login page.
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<string | null>}
+ */
+export async function readInlineFormError(page) {
+  return page.evaluate(() => {
+    const win = /** @type {any} */ (window);
+    const seenEls = win.__refillSeenEls instanceof WeakSet ? win.__refillSeenEls : null;
+    const candidates = [];
+    const nodes = Array.from(
+      document.querySelectorAll(
+        '[role="alert"], [aria-live], [class*="error" i], [class*="invalid" i], [class*="danger" i], [class*="warn" i], p, span, div'
+      )
+    );
+    for (const el of nodes) {
+      if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+      if (el.querySelector('input, button, select, textarea')) continue;
+      if (
+        el.closest(
+          '[class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i], header, nav'
+        )
+      ) {
+        continue;
+      }
+      const style = window.getComputedStyle(el);
+      if (style.position === 'fixed') continue;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        continue;
+      }
+      // Check if an ancestor toast container is position: fixed
+      let ancestor = el.parentElement;
+      let insideFixed = false;
+      while (ancestor && ancestor !== document.body) {
+        if (window.getComputedStyle(ancestor).position === 'fixed') {
+          insideFixed = true;
+          break;
+        }
+        ancestor = ancestor.parentElement;
+      }
+      if (insideFixed) continue;
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 10) continue;
+
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 200) continue;
+      if (/^Mr Khush/i.test(text) || /^ID \d+$/i.test(text) || text === 'Home') continue;
+
+      const cls = String(el.className || '');
+      const hasErrorClass = /error|invalid|danger|warn/i.test(cls) || el.getAttribute('role') === 'alert';
+      const colorMatch = style.color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      const isRedText =
+        colorMatch && Number(colorMatch[1]) > 175 && Number(colorMatch[2]) < 115 && Number(colorMatch[3]) < 115;
+      const matchesRefillMeaning =
+        /insufficient|not enough|low balance|less cash|cash limit|not allowed|can't make deposit|cant make deposit|cannot make deposit|exceed|minimum|maximum|not found|blocked|unauthorized|session expired/i.test(
+          text
+        );
+      const matchesAuthMeaning = /incorrect|invalid/i.test(text);
+
+      if (matchesRefillMeaning || matchesAuthMeaning || ((hasErrorClass || isRedText) && text.length >= 6)) {
+        const isFresh = seenEls ? !seenEls.has(el) : true;
+        candidates.push({
+          el,
+          text,
+          area: rect.width * rect.height,
+          score: (isFresh ? 4 : 0) + (matchesRefillMeaning ? 3 : matchesAuthMeaning ? 1 : 0),
+        });
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score || a.area - b.area);
+    return candidates[0].text;
+  });
+}
+
+/**
+ * Attempts to read the visible cashier profile balance on the page if displayed.
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<{ amount: number; raw: string } | null>}
+ */
+async function readCashierBalance(page) {
+  return page.evaluate(() => {
+    const header = document.querySelector('header') || document.body;
+    const text = (header?.innerText || '').slice(0, 600);
+    const match = text.match(/(?:NPR|₹|\$|USD|EUR|RUB|INR)\s*([\d,]+(?:\.\d{1,2})?)/i);
+    if (!match) return null;
+    const numeric = Number(match[1].replace(/,/g, ''));
+    if (!Number.isFinite(numeric)) return null;
+    return { amount: numeric, raw: match[0].trim() };
+  });
+}
+
+/**
+ * Classifies a 1win refill toast/error message into monitor outcomes.
  * @param {string} rawMessage
- * @returns {{ outcome: 'ALERT' | 'IGNORED' | 'OTHER'; normalized: string }}
+ * @returns {{ outcome: 'ALERT' | 'IGNORED' | 'AUTH_REQUIRED' | 'OTHER'; normalized: string }}
  */
 export function classifyToastMessage(rawMessage) {
-  const clean = rawMessage.replace(/\s+/g, ' ').trim();
+  const clean = String(rawMessage || '').replace(/\s+/g, ' ').trim();
   const lower = clean.toLowerCase();
 
-  if (lower.includes('cash limit exceeded') || lower.includes('cash id limit')) {
+  if (
+    /\bunauthorized\b|\bunauthenticated\b|\bsession expired\b|\btoken expired\b|\binvalid token\b|\bauthorization required\b/i.test(
+      lower
+    )
+  ) {
+    return { outcome: 'AUTH_REQUIRED', normalized: clean };
+  }
+
+  if (
+    lower.includes('cash limit exceeded') ||
+    lower.includes('cash id limit') ||
+    lower.includes('cash limit') ||
+    lower.includes('insufficient funds') ||
+    lower.includes('insufficient balance') ||
+    lower.includes('insufficient cash') ||
+    lower.includes('insufficient money') ||
+    lower.includes('not enough funds') ||
+    lower.includes('not enough balance') ||
+    lower.includes('not enough cash') ||
+    lower.includes('not enough money') ||
+    lower.includes('low balance') ||
+    lower.includes('less cash') ||
+    lower.includes('exceeds available balance') ||
+    lower.includes('exceeds balance') ||
+    lower.includes('balance is insufficient')
+  ) {
     return { outcome: 'ALERT', normalized: clean };
   }
 
   if (
     lower.includes('user not allowed to make deposit') ||
+    lower.includes('not allowed to make deposit') ||
+    lower.includes('not allowed to deposit') ||
     lower.includes("can't make deposit") ||
-    lower.includes('cant make deposit')
+    lower.includes('cant make deposit') ||
+    lower.includes('cannot make deposit') ||
+    lower.includes('can not make deposit') ||
+    lower.includes('deposit is not allowed') ||
+    lower.includes('deposit not allowed') ||
+    lower.includes('deposit prohibited') ||
+    lower.includes('deposit is prohibited') ||
+    lower.includes('deposits are disabled') ||
+    lower.includes('deposit disabled') ||
+    lower.includes('user cannot deposit') ||
+    lower.includes('unable to make deposit') ||
+    lower.includes('unable to deposit') ||
+    lower.includes('replenish is not allowed') ||
+    lower.includes('replenish not allowed') ||
+    lower.includes('user not found') ||
+    lower.includes('player not found') ||
+    lower.includes('user is blocked') ||
+    lower.includes('player is blocked')
   ) {
     return { outcome: 'IGNORED', normalized: clean };
   }
@@ -122,40 +477,235 @@ export function classifyToastMessage(rawMessage) {
 }
 
 /**
- * Attempts optional credential login on /login when CI environment secrets are configured.
+ * Extracts an error or status message from an API response JSON/text body.
+ * @param {unknown} body
+ * @returns {string | null}
+ */
+function extractMessageFromBody(body) {
+  if (!body) return null;
+  if (typeof body === 'string') {
+    const clean = body.replace(/\s+/g, ' ').trim();
+    return clean && clean.length <= 220 && !clean.startsWith('<') ? clean : null;
+  }
+  if (typeof body !== 'object') return null;
+
+  const obj = /** @type {Record<string, any>} */ (body);
+  const direct =
+    obj.message ??
+    obj.error_description ??
+    obj.detail ??
+    obj.msg ??
+    obj.reason ??
+    (typeof obj.error === 'string' ? obj.error : obj.error?.message) ??
+    (Array.isArray(obj.errors) ? obj.errors[0]?.message ?? obj.errors[0] : null);
+
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct.replace(/\s+/g, ' ').trim();
+  }
+  return null;
+}
+
+/**
+ * Attaches a scoped network response tracker on Playwright Page to capture backend
+ * API responses (errors/auth failures) during Search / Replenish / Confirm / Login.
+ * @param {import('playwright-core').Page} page
+ */
+function attachApiResponseTracker(page) {
+  /** @type {Array<{ url: string; method: string; status: number; message: string | null; isAuthError: boolean }>} */
+  let entries = [];
+
+  const handler = async (response) => {
+    try {
+      const req = response.request();
+      const method = req.method();
+      const url = response.url();
+      if (/google-analytics|googletagmanager|doubleclick|sentry|cloudflareinsights|yandex|facebook/i.test(url)) {
+        return;
+      }
+      if (!['POST', 'PUT', 'PATCH', 'GET'].includes(method)) return;
+      if (/\.(js|css|png|jpg|jpeg|svg|woff2?|ico|webp)(\?|$)/i.test(url)) return;
+
+      const status = response.status();
+      if (status < 400 && method === 'GET') return;
+
+      const contentType = response.headers()['content-type'] || '';
+      let message = null;
+      if (contentType.includes('application/json') || contentType.includes('text/plain')) {
+        const text = await response.text().catch(() => '');
+        if (text) {
+          try {
+            message = extractMessageFromBody(JSON.parse(text));
+          } catch {
+            message = extractMessageFromBody(text);
+          }
+        }
+      }
+
+      if (status === 401 || status === 403 || message || method !== 'GET') {
+        entries.push({
+          url,
+          method,
+          status,
+          message,
+          isAuthError: status === 401 || status === 403,
+        });
+      }
+    } catch {
+      // Ignore response parsing errors on closed/aborted requests
+    }
+  };
+
+  page.on('response', handler);
+
+  return {
+    reset() {
+      entries = [];
+    },
+    getAuthError() {
+      return entries.find((e) => e.isAuthError) ?? null;
+    },
+    getLatestMessage() {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i].message) return entries[i].message;
+      }
+      return null;
+    },
+    getLatestError() {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i].status >= 400) return entries[i];
+      }
+      return null;
+    },
+    hadOkMutation() {
+      return entries.some((e) => ['POST', 'PUT', 'PATCH'].includes(e.method) && e.status >= 200 && e.status < 300);
+    },
+    detach() {
+      page.off('response', handler);
+    },
+  };
+}
+
+/**
+ * Attempts credential login on 1win.win/login and returns detailed result.
  * @param {import('playwright-core').Page} page
  * @param {string} loginId
  * @param {string} password
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ ok: boolean; reason?: string }>}
  */
 export async function attemptCredentialLogin(page, loginId, password) {
-  if (!loginId || !password) return false;
-  if (!page.url().includes('/login')) return true;
-
-  const userInput = page
-    .locator('input[type="email"], input[type="tel"], input[name*="login" i], input[name*="email" i], input[type="text"]')
-    .first();
-  const passInput = page.locator('input[type="password"]').first();
-
-  const userVisible = await userInput.isVisible().catch(() => false);
-  const passVisible = await passInput.isVisible().catch(() => false);
-  if (!userVisible || !passVisible) return false;
-
-  await userInput.fill(loginId);
-  await passInput.fill(password);
-
-  const submitBtn = page
-    .locator('button[type="submit"], button:has-text("Log in"), button:has-text("Sign in"), button:has-text("Login")')
-    .first();
-  await submitBtn.click();
-
-  await page.waitForTimeout(4000);
-  if (!page.url().includes('/home/refill')) {
-    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1500);
+  const cleanId = String(loginId || '').trim();
+  if (!cleanId || !password) {
+    return { ok: false, reason: '1win email/login ID and password are required.' };
   }
 
-  return !page.url().includes('/login');
+  if (!isLoginUrl(page.url())) {
+    if (!page.url().includes('/home/refill')) {
+      await gotoWithRetry(page, TARGET_URL).catch(() => {});
+      await page.waitForTimeout(1000);
+    }
+    if (!isLoginUrl(page.url())) {
+      return { ok: true };
+    }
+  }
+
+  const userInput = page
+    .locator(
+      'input[autocomplete="username"], input[placeholder*="Login" i], input[type="email"], input[type="tel"], input[name*="login" i], input[name*="email" i], input[type="text"]'
+    )
+    .first();
+  const passInput = page.locator('input[autocomplete="current-password"], input[type="password"]').first();
+
+  try {
+    await userInput.waitFor({ state: 'visible', timeout: 8000 });
+    await passInput.waitFor({ state: 'visible', timeout: 8000 });
+  } catch {
+    return {
+      ok: false,
+      reason: '1win login form inputs did not appear on /login. Try opening Chrome or refreshing.',
+    };
+  }
+
+  const apiTracker = attachApiResponseTracker(page);
+  try {
+    await beginToastCapture(page).catch(() => {});
+    await userInput.fill('');
+    await userInput.fill(cleanId);
+    await passInput.fill('');
+    await passInput.fill(password);
+
+    const submitBtn = page
+      .locator(
+        'button[type="submit"], button:has-text("Login"), button:has-text("Log in"), button:has-text("Sign in")'
+      )
+      .first();
+    await submitBtn.waitFor({ state: 'visible', timeout: 5000 });
+    await submitBtn.click();
+
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(300);
+
+      if (!isLoginUrl(page.url())) {
+        if (!page.url().includes('/home/refill')) {
+          await gotoWithRetry(page, TARGET_URL).catch(() => {});
+          await page.waitForTimeout(1000);
+        }
+        if (!isLoginUrl(page.url())) {
+          return { ok: true };
+        }
+      }
+
+      const challengeVisible = await page
+        .evaluate(() => {
+          const captchaFrame = document.querySelector(
+            'iframe[src*="captcha" i], iframe[src*="turnstile" i], iframe[src*="hcaptcha" i], iframe[src*="recaptcha" i]'
+          );
+          if (captchaFrame) return 'CAPTCHA challenge detected on 1win login page.';
+          const otpInput = document.querySelector(
+            'input[name*="otp" i], input[name*="2fa" i], input[placeholder*="code" i]'
+          );
+          if (otpInput && /** @type {HTMLElement} */ (otpInput).offsetParent !== null) {
+            return '2FA / verification code required on 1win login page.';
+          }
+          const bodyText = (document.body?.innerText || '').toLowerCase();
+          if (/verify you are human|two-factor|verification code|enter otp/.test(bodyText)) {
+            return 'Verification (CAPTCHA/2FA) required on 1win login page.';
+          }
+          return null;
+        })
+        .catch(() => null);
+
+      if (challengeVisible) {
+        return {
+          ok: false,
+          reason: `${challengeVisible} Complete login manually in Chrome and sync your session.`,
+        };
+      }
+
+      const toastErr = await readCapturedToast(page).catch(() => null);
+      const inlineErr = await readInlineFormError(page).catch(() => null);
+      const apiErr = apiTracker.getLatestError();
+      const reason = toastErr || inlineErr || apiErr?.message;
+      if (reason && !/^login$/i.test(reason)) {
+        return { ok: false, reason: `1win login failed: ${reason}` };
+      }
+    }
+
+    const finalMsg =
+      (await readCapturedToast(page).catch(() => null)) ||
+      (await readInlineFormError(page).catch(() => null)) ||
+      apiTracker.getLatestMessage();
+
+    return {
+      ok: false,
+      reason: finalMsg
+        ? `1win login failed: ${finalMsg}`
+        : 'Still on /login after submitting credentials (check email/password or 2FA).',
+    };
+  } finally {
+    apiTracker.detach();
+    await endToastCapture(page);
+  }
 }
 
 /**
@@ -163,148 +713,341 @@ export async function attemptCredentialLogin(page, loginId, password) {
  * @param {import('playwright-core').Page} page
  * @param {string} playerId
  * @param {number} amount
- * @param {{ loginEmail?: string; loginPassword?: string; _retriedOnAuth?: boolean }} [authOptions]
- * @returns {Promise<{ outcome: 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED'; message: string }>}
+ * @param {{ loginEmail?: string; loginPassword?: string; _retriedOnAuth?: boolean; _reauthenticated?: boolean }} [authOptions]
+ * @returns {Promise<{ outcome: 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED'; message: string; reauthenticated?: boolean }>}
  */
 export async function checkSingleId(page, playerId, amount, authOptions = {}) {
+  let reauthenticated = Boolean(authOptions._reauthenticated);
+  let lastAuthErrorReason = '';
+
   const ensureLoggedIn = async () => {
-    if (!page.url().includes('/login')) return true;
+    if (!isLoginUrl(page.url())) return true;
     if (authOptions.loginEmail && authOptions.loginPassword) {
-      return attemptCredentialLogin(page, authOptions.loginEmail, authOptions.loginPassword);
+      const loginRes = await attemptCredentialLogin(
+        page,
+        authOptions.loginEmail,
+        authOptions.loginPassword
+      );
+      if (loginRes.ok) {
+        reauthenticated = true;
+        return true;
+      }
+      lastAuthErrorReason = loginRes.reason || '';
     }
     return false;
   };
 
-  if (page.url().includes('/login')) {
-    const ok = await ensureLoggedIn();
-    if (!ok) {
-      return {
-        outcome: 'AUTH_REQUIRED',
-        message: 'Session is on /login. Please sign in or sync a fresh 1win login session.',
-      };
-    }
-  }
+  const authFail = (fallbackMsg) => ({
+    outcome: /** @type {const} */ ('AUTH_REQUIRED'),
+    message: lastAuthErrorReason || fallbackMsg,
+    reauthenticated,
+  });
 
-  if (!page.url().includes('/home/refill')) {
-    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1200);
-    if (page.url().includes('/login')) {
-      const ok = await ensureLoggedIn();
-      if (!ok) {
-        return {
-          outcome: 'AUTH_REQUIRED',
-          message: 'Redirected to /login. Please sign in or sync a fresh 1win login session.',
-        };
-      }
-    }
-  }
+  const apiTracker = attachApiResponseTracker(page);
 
-  await dismissModalIfOpen(page);
-
-  const idInput = page.locator('input[placeholder="Enter player ID"]').first();
   try {
-    await idInput.waitFor({ state: 'visible', timeout: 12000 });
-  } catch (err) {
-    if (page.url().includes('/login')) {
+    if (isLoginUrl(page.url())) {
       const ok = await ensureLoggedIn();
       if (!ok) {
+        return authFail('Session is on /login. Enter 1win login credentials or sync a fresh session.');
+      }
+    }
+
+    if (!page.url().includes('/home/refill')) {
+      await gotoWithRetry(page, TARGET_URL);
+      await page.waitForTimeout(1200);
+      if (isLoginUrl(page.url())) {
+        const ok = await ensureLoggedIn();
+        if (!ok) {
+          return authFail('Redirected to /login. Enter 1win login credentials or sync a fresh session.');
+        }
+      }
+    }
+
+    await dismissModalIfOpen(page);
+
+    const idInput = page.locator('input[placeholder="Enter player ID"], input[placeholder*="player ID" i]').first();
+    try {
+      await idInput.waitFor({ state: 'visible', timeout: 12000 });
+    } catch (err) {
+      if (isLoginUrl(page.url())) {
+        const ok = await ensureLoggedIn();
+        if (!ok) {
+          return authFail('Session expired to /login while loading refill form.');
+        }
+        await idInput.waitFor({ state: 'visible', timeout: 12000 });
+      } else {
+        throw err;
+      }
+    }
+
+    await idInput.fill('');
+    await idInput.fill(playerId);
+
+    await beginToastCapture(page);
+    apiTracker.reset();
+
+    const searchBtn = page.locator('button:has-text("Search")').first();
+    await searchBtn.click();
+
+    const amountInput = page
+      .locator('input[placeholder^="min 150"], input[placeholder*="min" i], input[type="number"]')
+      .first();
+
+    let searchResolved = false;
+    const searchDeadline = Date.now() + 9000;
+    while (Date.now() < searchDeadline) {
+      if (isLoginUrl(page.url())) {
+        const ok = await ensureLoggedIn();
+        if (!ok) {
+          return authFail('Session redirected to /login after Search.');
+        }
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnAuth: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
+
+      if (await amountInput.isVisible().catch(() => false)) {
+        searchResolved = true;
+        break;
+      }
+
+      const searchToast = await readCapturedToast(page).catch(() => null);
+      const searchInline = await readInlineFormError(page).catch(() => null);
+      const searchApiMsg = apiTracker.getLatestMessage();
+      const authErr = apiTracker.getAuthError();
+
+      if (authErr && !authOptions._retriedOnAuth) {
+        await gotoWithRetry(page, TARGET_URL).catch(() => {});
+        await page.waitForTimeout(1000);
+        if (isLoginUrl(page.url())) await ensureLoggedIn();
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnAuth: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
+
+      const earlyMsg = searchToast || searchInline || searchApiMsg;
+      if (earlyMsg) {
+        const classified = classifyToastMessage(earlyMsg);
+        if (classified.outcome === 'AUTH_REQUIRED') {
+          return authFail(`1win returned "${classified.normalized}".`);
+        }
         return {
-          outcome: 'AUTH_REQUIRED',
-          message: 'Session expired to /login while loading refill form. Please sign in or sync a fresh 1win login session.',
+          outcome: classified.outcome,
+          message: classified.normalized,
+          reauthenticated,
         };
       }
-      await idInput.waitFor({ state: 'visible', timeout: 12000 });
-    } else {
-      throw err;
+
+      await page.waitForTimeout(250);
     }
-  }
-  await idInput.fill('');
-  await idInput.fill(playerId);
 
-  const searchBtn = page.locator('button:has-text("Search")').first();
-  await searchBtn.click();
+    if (!searchResolved) {
+      await amountInput.waitFor({ state: 'visible', timeout: 3000 });
+    }
 
-  await page.waitForTimeout(1200);
-  if (page.url().includes('/login')) {
-    const ok = await ensureLoggedIn();
-    if (!ok) {
+    await amountInput.fill('');
+    await amountInput.fill(String(amount));
+    await page.waitForTimeout(250);
+
+    const replenishBtn = page.locator('button:has-text("Replenish")').first();
+    await replenishBtn.waitFor({ state: 'visible', timeout: 6000 });
+
+    // Check if Replenish stays disabled (e.g., profile cash is less than amount or inline validation error)
+    let replenishEnabled = !(await replenishBtn.isDisabled().catch(() => false));
+    if (!replenishEnabled) {
+      await page.waitForTimeout(1000);
+      replenishEnabled = !(await replenishBtn.isDisabled().catch(() => false));
+    }
+
+    if (!replenishEnabled) {
+      const inlineErr = await readInlineFormError(page).catch(() => null);
+      if (inlineErr) {
+        const classified = classifyToastMessage(inlineErr);
+        if (classified.outcome === 'AUTH_REQUIRED') {
+          return authFail(`1win returned "${classified.normalized}".`);
+        }
+        return {
+          outcome: classified.outcome,
+          message: classified.normalized,
+          reauthenticated,
+        };
+      }
+
+      const balance = await readCashierBalance(page).catch(() => null);
+      if (balance !== null && balance.amount < amount) {
+        return {
+          outcome: 'ALERT',
+          message: `Less cash in profile (${balance.raw} available < ${amount} NPR); Replenish disabled.`,
+          reauthenticated,
+        };
+      }
+
       return {
-        outcome: 'AUTH_REQUIRED',
-        message: 'Session redirected to /login after Search. Please sign in or sync a fresh 1win login session.',
+        outcome: 'OTHER',
+        message: 'Replenish button is disabled for this player ID or amount.',
+        reauthenticated,
       };
     }
-  }
-  await searchBtn.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
 
-  const amountInput = page.locator('input[placeholder^="min 150"]').first();
-  await amountInput.waitFor({ state: 'visible', timeout: 10000 });
-  await amountInput.fill('');
-  await amountInput.fill(String(amount));
+    await beginToastCapture(page);
+    apiTracker.reset();
+    await replenishBtn.click();
 
-  const replenishBtn = page.locator('button:has-text("Replenish")').first();
-  await replenishBtn.waitFor({ state: 'visible', timeout: 6000 });
-  await replenishBtn.click();
+    const confirmBtn = page.locator('button:has-text("Confirm")').first();
+    let confirmVisible = false;
+    const modalDeadline = Date.now() + 8000;
+    while (Date.now() < modalDeadline) {
+      if (await confirmBtn.isVisible().catch(() => false)) {
+        confirmVisible = true;
+        break;
+      }
 
-  const confirmBtn = page.locator('button:has-text("Confirm")').first();
-  await confirmBtn.waitFor({ state: 'visible', timeout: 8000 });
+      if (isLoginUrl(page.url())) {
+        const ok = await ensureLoggedIn();
+        if (!ok) return authFail('Session redirected to /login after Replenish.');
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnAuth: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
 
-  // Wait briefly if a refill toast from the previous ID check is still fading out,
-  // so prevTexts never suppresses an identical toast for the current ID.
-  const clearDeadline = Date.now() + 6500;
-  while (Date.now() < clearDeadline) {
-    const lingering = await readTopRightToast(page, new Set());
-    if (
-      !lingering ||
-      !/cash limit exceeded|cash id limit|user not allowed|can't make deposit|cant make deposit|unauthorized|unauthenticated|session expired/i.test(
-        lingering
-      )
-    ) {
-      break;
+      const immediateToast = await readCapturedToast(page).catch(() => null);
+      const immediateInline = await readInlineFormError(page).catch(() => null);
+      const immediateApi = apiTracker.getLatestMessage();
+      const immediateMsg = immediateToast || immediateInline || immediateApi;
+      if (immediateMsg) {
+        const classified = classifyToastMessage(immediateMsg);
+        if (classified.outcome === 'AUTH_REQUIRED') {
+          if (!authOptions._retriedOnAuth) {
+            await gotoWithRetry(page, TARGET_URL).catch(() => {});
+            await page.waitForTimeout(1000);
+            if (isLoginUrl(page.url())) await ensureLoggedIn();
+            return checkSingleId(page, playerId, amount, {
+              ...authOptions,
+              _retriedOnAuth: true,
+              _reauthenticated: reauthenticated,
+            });
+          }
+          return authFail(`1win returned "${classified.normalized}".`);
+        }
+        return {
+          outcome: classified.outcome,
+          message: classified.normalized,
+          reauthenticated,
+        };
+      }
+
+      await page.waitForTimeout(200);
     }
-    await page.waitForTimeout(250);
-  }
 
-  const prevTexts = await snapshotVisibleTopRightTexts(page);
-  await confirmBtn.click();
-
-  let toastText = null;
-  const deadline = Date.now() + 7000;
-  while (Date.now() < deadline) {
-    toastText = await readTopRightToast(page, prevTexts);
-    if (toastText) break;
-    await page.waitForTimeout(200);
-  }
-
-  await dismissModalIfOpen(page);
-
-  if (!toastText) {
-    return {
-      outcome: 'OTHER',
-      message: 'No top-right notification message detected within 7s.',
-    };
-  }
-
-  const classified = classifyToastMessage(toastText);
-  if (
-    classified.outcome === 'OTHER' &&
-    /\bunauthorized\b|\bunauthenticated\b|\bsession expired\b/i.test(classified.normalized)
-  ) {
-    if (!authOptions._retriedOnAuth) {
-      await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
-      await page.waitForTimeout(1500);
-      return checkSingleId(page, playerId, amount, {
-        ...authOptions,
-        _retriedOnAuth: true,
-      });
+    if (!confirmVisible) {
+      await confirmBtn.waitFor({ state: 'visible', timeout: 2000 });
     }
-    return {
-      outcome: 'AUTH_REQUIRED',
-      message: `1win returned "${classified.normalized}". Please sign in or sync a fresh 1win login session.`,
-    };
-  }
 
-  return {
-    outcome: classified.outcome,
-    message: classified.normalized,
-  };
+    // Snapshot DOM WeakSet & attach fresh MutationObserver right before clicking Confirm.
+    // This completely eliminates false misses when a toast from the previous ID is still visible!
+    await beginToastCapture(page);
+    apiTracker.reset();
+    await confirmBtn.click();
+
+    let detectedMessage = null;
+    let apiFallbackMessage = null;
+    let apiSeenAt = 0;
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (isLoginUrl(page.url())) {
+        const ok = await ensureLoggedIn();
+        if (!ok) return authFail('Session expired to /login after Confirm.');
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnAuth: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
+
+      const toast = await readCapturedToast(page).catch(() => null);
+      if (toast) {
+        detectedMessage = toast;
+        break;
+      }
+
+      const authErr = apiTracker.getAuthError();
+      if (authErr) {
+        apiFallbackMessage = authErr.message || 'Unauthorized';
+        if (!apiSeenAt) apiSeenAt = Date.now();
+      } else if (!apiFallbackMessage) {
+        const apiMsg = apiTracker.getLatestMessage();
+        if (apiMsg) {
+          apiFallbackMessage = apiMsg;
+          apiSeenAt = Date.now();
+        }
+      }
+
+      // Give UI toast 700ms after API response to render clean text before falling back to API message
+      if (apiFallbackMessage && apiSeenAt && Date.now() - apiSeenAt >= 700) {
+        detectedMessage = apiFallbackMessage;
+        break;
+      }
+
+      await page.waitForTimeout(200);
+    }
+
+    if (!detectedMessage) {
+      detectedMessage =
+        apiFallbackMessage ||
+        (await readInlineFormError(page).catch(() => null));
+    }
+
+    await dismissModalIfOpen(page);
+
+    if (!detectedMessage) {
+      if (apiTracker.hadOkMutation()) {
+        return {
+          outcome: 'OTHER',
+          message: 'Refill request returned HTTP 2xx with no error toast.',
+          reauthenticated,
+        };
+      }
+      return {
+        outcome: 'OTHER',
+        message: 'No notification message detected within 8s.',
+        reauthenticated,
+      };
+    }
+
+    const classified = classifyToastMessage(detectedMessage);
+    if (classified.outcome === 'AUTH_REQUIRED') {
+      if (!authOptions._retriedOnAuth) {
+        await gotoWithRetry(page, TARGET_URL).catch(() => {});
+        await page.waitForTimeout(1200);
+        if (isLoginUrl(page.url())) {
+          await ensureLoggedIn();
+        }
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnAuth: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
+      return authFail(
+        `1win returned "${classified.normalized}". Update 1win credentials or sync a fresh login session.`
+      );
+    }
+
+    return {
+      outcome: classified.outcome,
+      message: classified.normalized,
+      reauthenticated,
+    };
+  } finally {
+    apiTracker.detach();
+    await endToastCapture(page);
+  }
 }
