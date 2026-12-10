@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { chromium } from 'playwright-core';
 import { sendNotification, setVapidDetails } from 'web-push';
-import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry } from '../src/lib/refill-monitor/checker.mjs';
+import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry, waitForAuthOrRefillReady } from '../src/lib/refill-monitor/checker.mjs';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -495,7 +495,7 @@ async function main() {
       });
       const page = await context.newPage();
       await gotoWithRetry(page, TARGET_URL);
-      await page.waitForTimeout(1500);
+      await waitForAuthOrRefillReady(page, 5000);
 
       let authenticated = !page.url().includes('/login');
       const wasInitiallyUnauthenticated = !authenticated;

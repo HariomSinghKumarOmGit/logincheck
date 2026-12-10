@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { BrowserContext, Page } from 'playwright-core';
 import { isDatabaseConfigured } from '@/lib/db';
-import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry } from './checker.mjs';
+import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry, waitForAuthOrRefillReady } from './checker.mjs';
 import type { CheckOutcome } from './types';
 import {
   clearCloudRefillCredentials,
@@ -532,7 +532,7 @@ export async function loginWithMonitorCredentials(input?: {
 
   await page.bringToFront().catch(() => {});
   await gotoWithRetry(page, TARGET_URL);
-  await page.waitForTimeout(1200);
+  await waitForAuthOrRefillReady(page, 5000);
 
   if (page.url().includes('/login')) {
     const loginRes = await attemptCredentialLogin(page, creds.loginId, creds.password);

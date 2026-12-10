@@ -86,9 +86,12 @@ export async function beginToastCapture(page) {
     const isExcluded = (el) => {
       if (!(el instanceof Element)) return true;
       if (el.closest('[role="dialog"], [aria-modal="true"]')) return true;
+      if (el.querySelectorAll('a').length > 1 || el.querySelectorAll('a, button').length > 2) {
+        return true;
+      }
       if (
-        el.closest('header, nav') &&
-        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i]')
+        el.closest('header, nav, aside, footer') &&
+        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="snackbar" i]')
       ) {
         return true;
       }
@@ -102,11 +105,14 @@ export async function beginToastCapture(page) {
       /^ID \d+$/i.test(text) ||
       /^Home$/i.test(text) ||
       /^NPR\s*[\d,.\s]+$/i.test(text) ||
-      /do you really want to fund/i.test(text);
+      /do you really want to fund/i.test(text) ||
+      /Agent withdrawals|Sub-agents|Agent agreement|1wincash|©\s*20\d{2}\s*1win|\bLogout\b|24\/7 support|Contact us if you have any questions/i.test(
+        text
+      );
 
     const extractLeafMessages = (root) => {
       if (!(root instanceof Element) || isExcluded(root)) return [];
-      const nodes = [root, ...Array.from(root.querySelectorAll('div, section, aside, p, span, li'))];
+      const nodes = [root, ...Array.from(root.querySelectorAll('div, section, p, span, li'))];
       const items = [];
       for (const el of nodes) {
         if (isExcluded(el)) continue;
@@ -131,29 +137,31 @@ export async function beginToastCapture(page) {
     };
 
     const looksLikeToastContainer = (el) => {
-      if (!(el instanceof Element)) return false;
+      if (!(el instanceof Element) || isExcluded(el)) return false;
       const role = el.getAttribute('role') || '';
       const cls = String(el.className || '');
       if (
         role === 'alert' ||
         role === 'status' ||
-        /toast|notify|notification|alert|snackbar|message/i.test(cls)
+        /toast|notify|notification|snackbar/i.test(cls)
       ) {
         return true;
       }
+      const style = window.getComputedStyle(el);
       const rect = el.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      if (rect.width >= 40 && rect.width <= vw * 0.55 && rect.height >= 16) {
+      if (
+        (style.position === 'fixed' || style.position === 'sticky' || style.position === 'absolute') &&
+        rect.width >= 40 &&
+        rect.width <= vw * 0.55 &&
+        rect.height >= 16
+      ) {
         const topArea = rect.top >= -10 && rect.top <= 340 && rect.right >= vw * 0.45;
         const bottomRight = rect.bottom <= vh + 10 && rect.top >= vh * 0.55 && rect.right >= vw * 0.55;
         if (topArea || bottomRight) return true;
       }
-      return Boolean(
-        el.querySelector(
-          '[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="snackbar" i]'
-        )
-      );
+      return false;
     };
 
     const observer = new MutationObserver((mutations) => {
@@ -252,13 +260,16 @@ export async function readCapturedToast(page) {
     const vh = window.innerHeight;
     const domItems = [];
 
-    const all = Array.from(document.querySelectorAll('div, section, aside, p, span, li'));
+    const all = Array.from(document.querySelectorAll('div, section, p, span, li'));
     for (const el of all) {
       if (seenEls.has(el)) continue;
       if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+      if (el.querySelectorAll('a').length > 1 || el.querySelectorAll('a, button').length > 2) {
+        continue;
+      }
       if (
-        el.closest('header, nav') &&
-        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i]')
+        el.closest('header, nav, aside, footer') &&
+        !el.closest('[role="alert"], [role="status"], [class*="toast" i], [class*="snackbar" i]')
       ) {
         continue;
       }
@@ -280,7 +291,7 @@ export async function readCapturedToast(page) {
       const isToastClass =
         el.getAttribute('role') === 'alert' ||
         el.getAttribute('role') === 'status' ||
-        /toast|notify|notification|alert|snackbar/i.test(String(el.className));
+        /toast|notify|notification|snackbar/i.test(String(el.className));
 
       if (!isTopRight && !isTopCenter && !isBottomRight && !isToastClass) continue;
 
@@ -291,7 +302,10 @@ export async function readCapturedToast(page) {
         /^ID \d+$/i.test(text) ||
         /^Home$/i.test(text) ||
         /^NPR\s*[\d,.\s]+$/i.test(text) ||
-        /do you really want to fund/i.test(text)
+        /do you really want to fund/i.test(text) ||
+        /Agent withdrawals|Sub-agents|Agent agreement|1wincash|©\s*20\d{2}\s*1win|\bLogout\b|24\/7 support|Contact us if you have any questions/i.test(
+          text
+        )
       ) {
         continue;
       }
@@ -334,9 +348,12 @@ export async function readInlineFormError(page) {
       if (el.querySelector('input, button, select, textarea')) continue;
       if (
         el.closest(
-          '[class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i], header, nav'
+          '[class*="toast" i], [class*="notify" i], [class*="notification" i], [class*="snackbar" i], header, nav, aside, footer'
         )
       ) {
+        continue;
+      }
+      if (el.querySelectorAll('a').length > 1 || el.querySelectorAll('a, button').length > 2) {
         continue;
       }
       const style = window.getComputedStyle(el);
@@ -361,7 +378,16 @@ export async function readInlineFormError(page) {
 
       const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
       if (!text || text.length > 200) continue;
-      if (/^Mr Khush/i.test(text) || /^ID \d+$/i.test(text) || text === 'Home') continue;
+      if (
+        /^Mr Khush/i.test(text) ||
+        /^ID \d+$/i.test(text) ||
+        text === 'Home' ||
+        /Agent withdrawals|Sub-agents|Agent agreement|1wincash|©\s*20\d{2}\s*1win|\bLogout\b|24\/7 support|Contact us if you have any questions/i.test(
+          text
+        )
+      ) {
+        continue;
+      }
 
       const cls = String(el.className || '');
       const hasErrorClass = /error|invalid|danger|warn/i.test(cls) || el.getAttribute('role') === 'alert';
@@ -576,6 +602,14 @@ function attachApiResponseTracker(page) {
       }
       return null;
     },
+    getLatestMutationError() {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (['POST', 'PUT', 'PATCH'].includes(entries[i].method) && entries[i].status >= 400) {
+          return entries[i];
+        }
+      }
+      return null;
+    },
     hadOkMutation() {
       return entries.some((e) => ['POST', 'PUT', 'PATCH'].includes(e.method) && e.status >= 200 && e.status < 300);
     },
@@ -583,6 +617,49 @@ function attachApiResponseTracker(page) {
       page.off('response', handler);
     },
   };
+}
+
+/**
+ * Waits briefly on an SPA route like /home/refill until either the refill input appears
+ * or an auth redirect to /login settles.
+ * @param {import('playwright-core').Page} page
+ * @param {number} [timeoutMs]
+ */
+export async function waitForAuthOrRefillReady(page, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (isLoginUrl(page.url())) return 'login';
+    const refillVisible = await page
+      .locator('input[placeholder="Enter player ID"], input[placeholder*="player ID" i]')
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (refillVisible) return 'refill';
+    await page.waitForTimeout(250);
+  }
+  return isLoginUrl(page.url()) ? 'login' : 'unknown';
+}
+
+/**
+ * Checks whether the authenticated 1win dashboard shell is currently rendered in DOM.
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<boolean>}
+ */
+async function isAuthenticatedShellVisible(page) {
+  return page
+    .evaluate(() => {
+      const passVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(
+        (el) => /** @type {HTMLElement} */ (el).offsetParent !== null
+      );
+      if (passVisible) return false;
+      const bodyText = document.body?.innerText || '';
+      return (
+        /\bLogout\b/i.test(bodyText) ||
+        /Agent withdrawals/i.test(bodyText) ||
+        Boolean(document.querySelector('input[placeholder*="player ID" i]'))
+      );
+    })
+    .catch(() => false);
 }
 
 /**
@@ -601,7 +678,7 @@ export async function attemptCredentialLogin(page, loginId, password) {
   if (!isLoginUrl(page.url())) {
     if (!page.url().includes('/home/refill')) {
       await gotoWithRetry(page, TARGET_URL).catch(() => {});
-      await page.waitForTimeout(1000);
+      await waitForAuthOrRefillReady(page, 4500);
     }
     if (!isLoginUrl(page.url())) {
       return { ok: true };
@@ -619,6 +696,11 @@ export async function attemptCredentialLogin(page, loginId, password) {
     await userInput.waitFor({ state: 'visible', timeout: 8000 });
     await passInput.waitFor({ state: 'visible', timeout: 8000 });
   } catch {
+    if (!isLoginUrl(page.url()) || (await isAuthenticatedShellVisible(page))) {
+      await gotoWithRetry(page, TARGET_URL).catch(() => {});
+      await waitForAuthOrRefillReady(page, 4500);
+      if (!isLoginUrl(page.url())) return { ok: true };
+    }
     return {
       ok: false,
       reason: '1win login form inputs did not appear on /login. Try opening Chrome or refreshing.',
@@ -627,7 +709,6 @@ export async function attemptCredentialLogin(page, loginId, password) {
 
   const apiTracker = attachApiResponseTracker(page);
   try {
-    await beginToastCapture(page).catch(() => {});
     await userInput.fill('');
     await userInput.fill(cleanId);
     await passInput.fill('');
@@ -639,16 +720,28 @@ export async function attemptCredentialLogin(page, loginId, password) {
       )
       .first();
     await submitBtn.waitFor({ state: 'visible', timeout: 5000 });
+
+    await beginToastCapture(page).catch(() => {});
+    apiTracker.reset();
+    const submittedAt = Date.now();
     await submitBtn.click();
 
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
       await page.waitForTimeout(300);
 
-      if (!isLoginUrl(page.url())) {
+      const shellAuthenticated = await isAuthenticatedShellVisible(page);
+      if (!isLoginUrl(page.url()) || shellAuthenticated) {
+        if (isLoginUrl(page.url())) {
+          // Wait briefly for SPA router to finish pushing /home
+          const urlDeadline = Date.now() + 3000;
+          while (Date.now() < urlDeadline && isLoginUrl(page.url())) {
+            await page.waitForTimeout(200);
+          }
+        }
         if (!page.url().includes('/home/refill')) {
           await gotoWithRetry(page, TARGET_URL).catch(() => {});
-          await page.waitForTimeout(1000);
+          await waitForAuthOrRefillReady(page, 5000);
         }
         if (!isLoginUrl(page.url())) {
           return { ok: true };
@@ -682,25 +775,43 @@ export async function attemptCredentialLogin(page, loginId, password) {
         };
       }
 
-      const toastErr = await readCapturedToast(page).catch(() => null);
-      const inlineErr = await readInlineFormError(page).catch(() => null);
-      const apiErr = apiTracker.getLatestError();
-      const reason = toastErr || inlineErr || apiErr?.message;
-      if (reason && !/^login$/i.test(reason)) {
-        return { ok: false, reason: `1win login failed: ${reason}` };
+      const mutationErr = apiTracker.getLatestMutationError();
+      if (mutationErr?.message) {
+        return { ok: false, reason: `1win login failed: ${mutationErr.message}` };
+      }
+
+      // Give the SPA redirect 1.8s before treating DOM messages as a login error
+      if (Date.now() - submittedAt >= 1800) {
+        const toastErr = await readCapturedToast(page).catch(() => null);
+        const inlineErr = await readInlineFormError(page).catch(() => null);
+        const reason = toastErr || inlineErr;
+        if (
+          reason &&
+          !/^(welcome|login|restore password)$/i.test(reason) &&
+          !/Agent withdrawals|Sub-agents|Logout|1wincash/i.test(reason)
+        ) {
+          return { ok: false, reason: `1win login failed: ${reason}` };
+        }
+        if (mutationErr) {
+          return {
+            ok: false,
+            reason: `1win login failed (HTTP ${mutationErr.status}). Check your 1win email/login ID and password.`,
+          };
+        }
       }
     }
 
     const finalMsg =
+      apiTracker.getLatestMutationError()?.message ||
       (await readCapturedToast(page).catch(() => null)) ||
-      (await readInlineFormError(page).catch(() => null)) ||
-      apiTracker.getLatestMessage();
+      (await readInlineFormError(page).catch(() => null));
 
     return {
       ok: false,
-      reason: finalMsg
-        ? `1win login failed: ${finalMsg}`
-        : 'Still on /login after submitting credentials (check email/password or 2FA).',
+      reason:
+        finalMsg && !/Agent withdrawals|Sub-agents|Logout|1wincash/i.test(finalMsg)
+          ? `1win login failed: ${finalMsg}`
+          : 'Still on /login after submitting credentials (check email/password or 2FA).',
     };
   } finally {
     apiTracker.detach();
