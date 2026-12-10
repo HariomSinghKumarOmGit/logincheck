@@ -250,7 +250,7 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
 
   // Wait briefly if a refill toast from the previous ID check is still fading out,
   // so prevTexts never suppresses an identical toast for the current ID.
-  const clearDeadline = Date.now() + 3000;
+  const clearDeadline = Date.now() + 6500;
   while (Date.now() < clearDeadline) {
     const lingering = await readTopRightToast(page, new Set());
     if (

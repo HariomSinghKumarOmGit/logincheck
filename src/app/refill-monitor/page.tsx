@@ -93,7 +93,10 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
   }
 }
 
-function playAlertChime(audioCtxRef: React.MutableRefObject<AudioContext | null>) {
+function playAlertChime(
+  audioCtxRef: React.MutableRefObject<AudioContext | null>,
+  allowCreate = false
+) {
   try {
     const AudioCtx =
       window.AudioContext ||
@@ -101,10 +104,12 @@ function playAlertChime(audioCtxRef: React.MutableRefObject<AudioContext | null>
     if (!AudioCtx) return;
 
     if (!audioCtxRef.current) {
+      if (!allowCreate) return;
       audioCtxRef.current = new AudioCtx();
     }
     const ctx = audioCtxRef.current;
     if (ctx.state === 'suspended') {
+      if (!allowCreate) return;
       void ctx.resume();
     }
 
@@ -279,7 +284,7 @@ export default function RefillMonitorPage() {
         data.latestAlert &&
         data.latestAlert.alertId !== lastHandledAlertIdRef.current
       ) {
-        const isFirstLoad = lastHandledAlertIdRef.current === null && data.cycleCount === 0;
+        const isFirstLoad = lastHandledAlertIdRef.current === null;
         lastHandledAlertIdRef.current = data.latestAlert.alertId;
 
         if (!isFirstLoad) {
@@ -412,7 +417,7 @@ export default function RefillMonitorPage() {
   const handleTestAlert = async () => {
     unlockAudio();
     if (soundEnabled) {
-      playAlertChime(audioCtxRef);
+      playAlertChime(audioCtxRef, true);
     }
 
     setPushBusy(true);

@@ -438,23 +438,33 @@ export async function triggerGitHubMonitorRun(): Promise<{ triggered: boolean; m
   }
 
   const branch = process.env.GITHUB_BRANCH || 'main';
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/actions/workflows/refill-monitor.yml/dispatches`,
-    {
-      method: 'POST',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ ref: branch }),
-    }
-  );
+  const dispatchUrl = `https://api.github.com/repos/${repo}/actions/workflows/refill-monitor.yml/dispatches`;
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      ref: branch,
+      inputs: { loop_duration_seconds: '840' },
+    }),
+  };
+
+  let res = await fetch(dispatchUrl, requestInit);
+  if (res.status >= 500) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    res = await fetch(dispatchUrl, requestInit);
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`GitHub Actions dispatch failed (HTTP ${res.status}): ${errText || res.statusText}`);
+    return {
+      triggered: false,
+      message: `GitHub Actions dispatch failed (HTTP ${res.status}): ${errText || res.statusText || 'Transient GitHub API error'}`,
+    };
   }
 
   return {

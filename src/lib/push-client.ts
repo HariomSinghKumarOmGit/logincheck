@@ -286,10 +286,20 @@ export async function enablePushNotifications(options: {
   }
 
   if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidKey),
-    });
+    try {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidKey),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Push service registration failed.';
+      return {
+        ok: false,
+        permission: perm,
+        endpoint: null,
+        error: `${msg} (If using Brave, enable "Use Google services for push messaging" in settings; avoid Incognito/restricted networks.)`,
+      };
+    }
   }
 
   const json = sub.toJSON();
