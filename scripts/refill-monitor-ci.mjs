@@ -194,6 +194,43 @@ function appendStepSummary(markdown) {
   }
 }
 
+function readLocalFileConfig() {
+  const localStatePath = path.join(process.cwd(), '.refill-monitor-state.json');
+  if (!fs.existsSync(localStatePath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(localStatePath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function resolveMonitorConfig(dbRow, localFileConfig) {
+  const envIds = parseIds(process.env.REFILL_MONITOR_IDS);
+  const dbIds = Array.isArray(dbRow?.ids) ? dbRow.ids.map(String).filter(Boolean) : [];
+  const fileIds = Array.isArray(localFileConfig.ids) ? localFileConfig.ids.map(String).filter(Boolean) : [];
+  const ids = envIds.length > 0 ? envIds : dbIds.length > 0 ? dbIds : fileIds.length > 0 ? fileIds : ['22187128', '2338464'];
+
+  const envAmount = Number(process.env.REFILL_MONITOR_AMOUNT);
+  const amount =
+    Number.isFinite(envAmount) && envAmount >= 150
+      ? Math.round(envAmount)
+      : typeof dbRow?.amount === 'number' && dbRow.amount > 0
+        ? dbRow.amount
+        : typeof localFileConfig.amount === 'number' && localFileConfig.amount > 0
+          ? localFileConfig.amount
+          : 1000;
+
+  const envInterval = Number(process.env.LOOP_INTERVAL_SECONDS);
+  const intervalSeconds =
+    Number.isFinite(envInterval) && envInterval >= 10
+      ? Math.round(envInterval)
+      : typeof dbRow?.interval_seconds === 'number' && dbRow.interval_seconds >= 10
+        ? dbRow.interval_seconds
+        : 60;
+
+  return { ids, amount, intervalSeconds };
+}
+
 async function main() {
   const dbUrl = getDbConnectionString();
   let pool = null;
@@ -222,31 +259,8 @@ async function main() {
       return;
     }
 
-    // Resolve IDs & amount
-    let localFileConfig = {};
-    const localStatePath = path.join(process.cwd(), '.refill-monitor-state.json');
-    if (fs.existsSync(localStatePath)) {
-      try {
-        localFileConfig = JSON.parse(fs.readFileSync(localStatePath, 'utf8'));
-      } catch {
-        localFileConfig = {};
-      }
-    }
-
-    const envIds = parseIds(process.env.REFILL_MONITOR_IDS);
-    const dbIds = Array.isArray(dbRow?.ids) ? dbRow.ids.map(String).filter(Boolean) : [];
-    const fileIds = Array.isArray(localFileConfig.ids) ? localFileConfig.ids.map(String).filter(Boolean) : [];
-    const ids = envIds.length > 0 ? envIds : dbIds.length > 0 ? dbIds : fileIds.length > 0 ? fileIds : ['22187128', '2338464'];
-
-    const envAmount = Number(process.env.REFILL_MONITOR_AMOUNT);
-    const amount =
-      Number.isFinite(envAmount) && envAmount >= 150
-        ? Math.round(envAmount)
-        : typeof dbRow?.amount === 'number' && dbRow.amount > 0
-          ? dbRow.amount
-          : typeof localFileConfig.amount === 'number' && localFileConfig.amount > 0
-            ? localFileConfig.amount
-            : 1000;
+    const localFileConfig = readLocalFileConfig();
+    let { ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig);
 
     // Resolve 1win storageState (env secret first, then encrypted DB session)
     let storageState = null;
@@ -259,12 +273,15 @@ async function main() {
 
     const loginEmail = process.env.ONEWIN_LOGIN_EMAIL || '';
     const loginPassword = process.env.ONEWIN_LOGIN_PASSWORD || '';
-    const cycle = (dbRow?.cycle_count ?? 0) + 1;
+    const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
+    const runStartedAtMs = Date.now();
+    let cycle = dbRow?.cycle_count ?? 0;
     let alertCount = dbRow?.alert_count ?? 0;
     let latestAlert = dbRow?.latest_alert ?? null;
     let lastError = null;
 
     if (!storageState && (!loginEmail || !loginPassword)) {
+      cycle += 1;
       const msg =
         'No 1win login session found. Run `npm run refill:export-session` locally or sync your session in /refill-monitor, or set ONEWIN_STORAGE_STATE in GitHub Secrets.';
       console.warn(`[RefillMonitor CI] ${msg}`);
@@ -299,7 +316,6 @@ async function main() {
       ],
     });
 
-    const results = [];
     try {
       const context = await browser.newContext({
         ...(storageState ? { storageState } : {}),
@@ -310,55 +326,119 @@ async function main() {
       await page.waitForTimeout(1500);
 
       let authenticated = !page.url().includes('/login');
+      let iteration = 0;
 
-      for (const playerId of ids) {
-        try {
-          const result = await checkSingleId(page, playerId, amount, {
-            loginEmail,
-            loginPassword,
-          });
-          results.push({ playerId, ...result });
-          console.log(`[RefillMonitor CI] ID=${playerId} outcome=${result.outcome} msg=${result.message}`);
+      while (true) {
+        const cycleStartMs = Date.now();
 
-          if (pool) {
-            await pool.query(
-              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-               values ($1, $2, $3, $4, $5, $6)`,
-              [cycle, playerId, amount, result.outcome, result.message, 'github-actions']
-            );
-          }
-
-          if (result.outcome === 'ALERT') {
-            alertCount += 1;
-            latestAlert = {
-              alertId: `${Date.now()}-${playerId}`,
-              playerId,
-              amount,
-              message: result.message,
-              timestamp: new Date().toISOString(),
-            };
-            await sendAlerts(pool, latestAlert);
-          }
-
-          if (result.outcome === 'AUTH_REQUIRED') {
-            authenticated = false;
-            lastError = result.message;
+        if (iteration > 0 && pool) {
+          const res = await pool.query(`select * from public.refill_monitor_state where id = 1 limit 1`);
+          dbRow = res.rows[0] ?? dbRow;
+          if (dbRow && dbRow.cloud_enabled === false && !forceRun) {
+            console.log('[RefillMonitor CI] Cloud cron was paused in dashboard. Stopping loop.');
             break;
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Unexpected check error';
-          results.push({ playerId, outcome: 'ERROR', message: msg });
-          console.error(`[RefillMonitor CI] ID=${playerId} ERROR:`, msg);
-          if (pool) {
-            await pool.query(
-              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-               values ($1, $2, $3, $4, $5, $6)`,
-              [cycle, playerId, amount, 'ERROR', msg, 'github-actions']
-            );
-          }
+          ({ ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig));
+          cycle = dbRow?.cycle_count ?? cycle;
+          alertCount = dbRow?.alert_count ?? alertCount;
+          latestAlert = dbRow?.latest_alert ?? latestAlert;
         }
 
-        await page.waitForTimeout(1000).catch(() => {});
+        cycle += 1;
+        lastError = null;
+        const results = [];
+
+        for (const playerId of ids) {
+          try {
+            const result = await checkSingleId(page, playerId, amount, {
+              loginEmail,
+              loginPassword,
+            });
+            results.push({ playerId, ...result });
+            console.log(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} outcome=${result.outcome} msg=${result.message}`);
+
+            if (pool) {
+              await pool.query(
+                `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+                 values ($1, $2, $3, $4, $5, $6)`,
+                [cycle, playerId, amount, result.outcome, result.message, 'github-actions']
+              );
+            }
+
+            if (result.outcome === 'ALERT') {
+              alertCount += 1;
+              latestAlert = {
+                alertId: `${Date.now()}-${playerId}`,
+                playerId,
+                amount,
+                message: result.message,
+                timestamp: new Date().toISOString(),
+              };
+              await sendAlerts(pool, latestAlert);
+            }
+
+            if (result.outcome === 'AUTH_REQUIRED') {
+              authenticated = false;
+              lastError = result.message;
+              break;
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unexpected check error';
+            results.push({ playerId, outcome: 'ERROR', message: msg });
+            console.error(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} ERROR:`, msg);
+            if (pool) {
+              await pool.query(
+                `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+                 values ($1, $2, $3, $4, $5, $6)`,
+                [cycle, playerId, amount, 'ERROR', msg, 'github-actions']
+              );
+            }
+          }
+
+          await page.waitForTimeout(1000).catch(() => {});
+        }
+
+        if (pool) {
+          await pool.query(
+            `update public.refill_monitor_state
+             set cycle_count = $1,
+                 alert_count = $2,
+                 last_cycle_at = now(),
+                 next_cycle_at = now() + ($5::integer || ' seconds')::interval,
+                 last_source = 'github-actions',
+                 last_error = $3,
+                 latest_alert = $4::jsonb,
+                 updated_at = now()
+             where id = 1`,
+            [
+              cycle,
+              alertCount,
+              lastError,
+              latestAlert ? JSON.stringify(latestAlert) : null,
+              intervalSeconds,
+            ]
+          );
+        }
+
+        const lines = results.map(
+          (r) => `- \`${r.playerId}\` (${amount} NPR): **${r.outcome}** — ${r.message}`
+        );
+        appendStepSummary(`### 1win Refill Monitor (Cycle #${cycle})\n${lines.join('\n')}`);
+
+        if (!authenticated || loopDurationSeconds <= 0) {
+          break;
+        }
+
+        const cycleDurationMs = Date.now() - cycleStartMs;
+        const waitMs = Math.max(5_000, intervalSeconds * 1000 - cycleDurationMs);
+        const elapsedMs = Date.now() - runStartedAtMs;
+        if (elapsedMs + waitMs > loopDurationSeconds * 1000) {
+          break;
+        }
+
+        console.log(`[RefillMonitor CI] Waiting ${Math.round(waitMs / 1000)}s before next cycle...`);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        iteration += 1;
       }
 
       // Refresh encrypted session in Postgres if still authenticated
@@ -384,26 +464,6 @@ async function main() {
     } finally {
       await browser.close().catch(() => {});
     }
-
-    if (pool) {
-      await pool.query(
-        `update public.refill_monitor_state
-         set cycle_count = $1,
-             alert_count = $2,
-             last_cycle_at = now(),
-             last_source = 'github-actions',
-             last_error = $3,
-             latest_alert = $4::jsonb,
-             updated_at = now()
-         where id = 1`,
-        [cycle, alertCount, lastError, latestAlert ? JSON.stringify(latestAlert) : null]
-      );
-    }
-
-    const lines = results.map(
-      (r) => `- \`${r.playerId}\` (${amount} NPR): **${r.outcome}** — ${r.message}`
-    );
-    appendStepSummary(`### 1win Refill Monitor (Cycle #${cycle})\n${lines.join('\n')}`);
   } finally {
     if (pool) await pool.end().catch(() => {});
   }

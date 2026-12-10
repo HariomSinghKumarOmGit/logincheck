@@ -12,9 +12,9 @@ concurrency:
 jobs:
   trigger-cron:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
-      - name: Call /api/cron/monitor
+      - name: Call /api/cron/monitor every minute
         env:
           APP_URL: ${{ secrets.APP_URL || vars.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -24,4 +24,15 @@ jobs:
             echo "CRON_SECRET secret is not configured; skipping /api/cron/monitor call."
             exit 0
           fi
-          curl -fsSL -H "Authorization: Bearer ${CRON_SECRET}" "${BASE_URL%/}/api/cron/monitor"
+          CYCLES=5
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            CYCLES=1
+          fi
+          for i in $(seq 1 "${CYCLES}"); do
+            echo "[$(date -u +%H:%M:%SZ)] Triggering /api/cron/monitor (cycle ${i}/${CYCLES})"
+            curl -fsSL -H "Authorization: Bearer ${CRON_SECRET}" "${BASE_URL%/}/api/cron/monitor"
+            echo ""
+            if [ "${i}" -lt "${CYCLES}" ]; then
+              sleep 60
+            fi
+          done

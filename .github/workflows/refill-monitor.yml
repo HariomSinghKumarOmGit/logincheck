@@ -79,6 +79,7 @@ jobs:
           REFILL_MONITOR_IDS: ${{ inputs.ids || vars.REFILL_MONITOR_IDS }}
           REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
           FORCE_RUN: ${{ inputs.force_run }}
+          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '250' || '0' }}
         run: |
           if command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x850x24" node scripts/refill-monitor-ci.mjs
