@@ -1,4 +1,4 @@
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 import { sendWebPushToUsers } from '@/lib/notifications/push';
 import { optionalChannels } from '@/lib/notifications/channels';
 import type { AccountStatus, MonitoredAccount, NotificationType } from '@/types/database';
@@ -31,16 +31,13 @@ export async function dispatchStatusChangeNotifications({
     return 0;
   }
 
-  const admin = createAdminClient();
-
   // Fetch all admin user IDs so admins also receive status change alerts
-  const { data: admins } = await admin
-    .from('profiles')
-    .select('id')
-    .eq('role', 'admin');
+  const { rows: admins } = await dbQuery<{ id: string }>(
+    `select id from public.profiles where role = 'admin'`
+  );
 
   const recipientSet = new Set<string>([account.user_id]);
-  for (const a of admins ?? []) {
+  for (const a of admins) {
     if (a.id) recipientSet.add(a.id);
   }
   const recipientIds = Array.from(recipientSet);
@@ -59,28 +56,25 @@ export async function dispatchStatusChangeNotifications({
   const type: NotificationType = newStatus;
   const dedupeKey = `${runId}:${account.id}:${newStatus}`;
 
-  const rows = recipientIds.map((uid) => ({
-    user_id: uid,
-    account_id: account.id,
-    title,
-    message: uid === account.user_id ? userMessage : adminMessage,
-    type,
-    is_read: false,
-    dedupe_key: dedupeKey,
-  }));
-
-  // Upsert/ignore on (user_id, dedupe_key) guarantees notification deduplication
-  const { data: inserted, error } = await admin
-    .from('notifications')
-    .upsert(rows, { onConflict: 'user_id,dedupe_key', ignoreDuplicates: true })
-    .select('id, user_id');
-
-  if (error) {
-    console.error('[Notifications] Failed to insert notification rows:', error.message);
-    return 0;
+  const insertedUserIds: string[] = [];
+  for (const uid of recipientIds) {
+    const msg = uid === account.user_id ? userMessage : adminMessage;
+    try {
+      const res = await dbQuery<{ user_id: string }>(
+        `insert into public.notifications (user_id, account_id, title, message, type, is_read, dedupe_key)
+         values ($1, $2, $3, $4, $5, false, $6)
+         on conflict (user_id, dedupe_key) where dedupe_key is not null do nothing
+         returning user_id`,
+        [uid, account.id, title, msg, type, dedupeKey]
+      );
+      if (res.rows[0]?.user_id) {
+        insertedUserIds.push(res.rows[0].user_id);
+      }
+    } catch (err) {
+      console.error('[Notifications] Failed to insert notification row:', err);
+    }
   }
 
-  const insertedUserIds = (inserted ?? []).map((r) => r.user_id as string);
   if (insertedUserIds.length === 0) {
     return 0;
   }

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireApiAdmin } from '@/lib/auth';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
+import { hashPassword } from '@/lib/password';
 
 const updateUserSchema = z.object({
   full_name: z.string().min(1).optional(),
@@ -29,48 +30,39 @@ export async function PATCH(
   }
 
   const data = parsed.data;
-  const admin = createAdminClient();
+  const setClauses: string[] = [];
+  const values: unknown[] = [];
 
-  if (data.email || data.password || data.full_name || data.role) {
-    const authUpdates: {
-      email?: string;
-      password?: string;
-      user_metadata?: Record<string, unknown>;
-    } = {};
-    if (data.email) authUpdates.email = data.email;
-    if (data.password) authUpdates.password = data.password;
-    if (data.full_name || data.role) {
-      authUpdates.user_metadata = {
-        ...(data.full_name ? { full_name: data.full_name } : {}),
-        ...(data.role ? { role: data.role } : {}),
-      };
-    }
+  const addField = (col: string, val: unknown) => {
+    values.push(val);
+    setClauses.push(`${col} = $${values.length}`);
+  };
 
-    const { error: authErr } = await admin.auth.admin.updateUserById(id, authUpdates);
-    if (authErr) {
-      return NextResponse.json({ error: authErr.message }, { status: 400 });
-    }
+  if (data.full_name !== undefined) addField('full_name', data.full_name);
+  if (data.email !== undefined) addField('email', data.email.trim().toLowerCase());
+  if (data.role !== undefined) addField('role', data.role);
+  if (data.monitoring_enabled !== undefined) addField('monitoring_enabled', data.monitoring_enabled);
+  if (data.password !== undefined) addField('password_hash', hashPassword(data.password));
+
+  if (setClauses.length === 0) {
+    return NextResponse.json({ ok: true });
   }
 
-  const profileUpdates: Record<string, unknown> = {};
-  if (data.full_name !== undefined) profileUpdates.full_name = data.full_name;
-  if (data.email !== undefined) profileUpdates.email = data.email;
-  if (data.role !== undefined) profileUpdates.role = data.role;
-  if (data.monitoring_enabled !== undefined) {
-    profileUpdates.monitoring_enabled = data.monitoring_enabled;
+  values.push(id);
+  try {
+    await dbQuery(
+      `update public.profiles
+       set ${setClauses.join(', ')}, updated_at = now()
+       where id = $${values.length}`,
+      values
+    );
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  if (Object.keys(profileUpdates).length > 0) {
-    const { error: profileErr } = await admin
-      .from('profiles')
-      .update(profileUpdates)
-      .eq('id', id);
-    if (profileErr) {
-      return NextResponse.json({ error: profileErr.message }, { status: 500 });
-    }
-  }
-
-  return NextResponse.json({ ok: true });
 }
 
 export async function DELETE(
@@ -88,11 +80,13 @@ export async function DELETE(
     );
   }
 
-  const admin = createAdminClient();
-  const { error: deleteErr } = await admin.auth.admin.deleteUser(id);
-  if (deleteErr) {
-    return NextResponse.json({ error: deleteErr.message }, { status: 400 });
+  try {
+    await dbQuery(`delete from public.profiles where id = $1`, [id]);
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ ok: true });
 }

@@ -1,5 +1,5 @@
 import { sendNotification, setVapidDetails } from 'web-push';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 import type { PushSubscriptionRecord } from '@/types/database';
 
 let vapidConfigured = false;
@@ -37,14 +37,13 @@ export async function sendWebPushToUsers(
     return { sent: 0, failed: 0, pruned: 0 };
   }
 
-  const admin = createAdminClient();
-  const { data: subscriptions, error } = await admin
-    .from('push_subscriptions')
-    .select('*')
-    .in('user_id', userIds)
-    .eq('enabled', true);
+  const { rows: subscriptions } = await dbQuery<PushSubscriptionRecord>(
+    `select * from public.push_subscriptions
+     where user_id = any($1::uuid[]) and enabled = true`,
+    [userIds]
+  );
 
-  if (error || !subscriptions || subscriptions.length === 0) {
+  if (subscriptions.length === 0) {
     return { sent: 0, failed: 0, pruned: 0 };
   }
 
@@ -93,7 +92,7 @@ export async function sendWebPushToUsers(
   );
 
   if (expiredIds.length > 0) {
-    await admin.from('push_subscriptions').delete().in('id', expiredIds);
+    await dbQuery(`delete from public.push_subscriptions where id = any($1::uuid[])`, [expiredIds]);
   }
 
   return { sent, failed, pruned: expiredIds.length };

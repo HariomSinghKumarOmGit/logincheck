@@ -39,3 +39,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local refill monitor browser profile & state
+.chrome-refill-profile/
+.refill-monitor-state.json

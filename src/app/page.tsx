@@ -61,11 +61,17 @@ export default async function HomePage() {
 
           <div className="flex flex-wrap justify-center gap-4">
             <Link
-              href="/admin"
+              href="/refill-monitor"
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-6 py-3 text-sm font-semibold text-white hover:bg-emerald-700"
             >
-              Open Admin Console
+              Open 1win Refill Monitor
               <ArrowRight className="h-4 w-4" />
+            </Link>
+            <Link
+              href="/admin"
+              className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-6 py-3 text-sm font-semibold hover:bg-muted"
+            >
+              Open Admin Console
             </Link>
             <Link
               href="/login"

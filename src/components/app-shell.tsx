@@ -14,7 +14,6 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
 import { useTheme } from '@/components/theme-provider';
 import { NotificationDropdown } from '@/components/notification-dropdown';
 import { Button } from '@/components/ui/button';
@@ -51,8 +50,7 @@ export function AppShell({
       ];
 
   const handleSignOut = async () => {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    await fetch('/api/auth/logout', { method: 'POST' });
     router.push('/login');
     router.refresh();
   };

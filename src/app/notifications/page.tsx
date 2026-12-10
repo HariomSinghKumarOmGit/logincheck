@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getCurrentUserWithProfile } from '@/lib/auth';
-import { createClient } from '@/lib/supabase/server';
+import { dbQuery } from '@/lib/db';
 import { AppShell } from '@/components/app-shell';
 import { NotificationsCenterClient } from '@/components/notifications-center-client';
 import type { NotificationItem } from '@/types/database';
@@ -11,19 +11,19 @@ export default async function NotificationsPage() {
   const session = await getCurrentUserWithProfile();
   if (!session) redirect('/login');
 
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from('notifications')
-    .select('*')
-    .eq('user_id', session.userId)
-    .order('created_at', { ascending: false })
-    .limit(100);
+  const { rows } = await dbQuery<NotificationItem>(
+    `select * from public.notifications
+     where user_id = $1
+     order by created_at desc
+     limit 100`,
+    [session.userId]
+  );
 
   return (
     <AppShell profile={session.profile}>
       <NotificationsCenterClient
         userId={session.userId}
-        initialNotifications={(data ?? []) as NotificationItem[]}
+        initialNotifications={rows}
       />
     </AppShell>
   );

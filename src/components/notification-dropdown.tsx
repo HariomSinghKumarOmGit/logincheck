@@ -3,7 +3,6 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { Bell, CheckCheck } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
 import { formatRelativeTime } from '@/lib/utils';
 import type { NotificationItem } from '@/types/database';
 import { Button } from '@/components/ui/button';
@@ -34,26 +33,13 @@ export function NotificationDropdown({ userId }: { userId: string }) {
       }
     })();
 
-    const supabase = createClient();
-    const channel = supabase
-      .channel(`notifications:${userId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notifications',
-          filter: `user_id=eq.${userId}`,
-        },
-        () => {
-          void loadNotifications();
-        }
-      )
-      .subscribe();
+    const timer = setInterval(() => {
+      void loadNotifications();
+    }, 30_000);
 
     return () => {
       cancelled = true;
-      supabase.removeChannel(channel);
+      clearInterval(timer);
     };
   }, [userId, loadNotifications]);
 

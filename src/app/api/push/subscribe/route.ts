@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireApiAuth } from '@/lib/auth';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 import { checkRateLimit } from '@/lib/rate-limit';
 
 const subscribeSchema = z.object({
@@ -21,18 +21,21 @@ export async function GET() {
   const { error, session } = await requireApiAuth();
   if (error || !session) return error;
 
-  const admin = createAdminClient();
-  const { data, error: fetchError } = await admin
-    .from('push_subscriptions')
-    .select('id, endpoint, user_agent, enabled, created_at, updated_at')
-    .eq('user_id', session.userId)
-    .order('created_at', { ascending: false });
-
-  if (fetchError) {
-    return NextResponse.json({ error: fetchError.message }, { status: 500 });
+  try {
+    const { rows } = await dbQuery(
+      `select id, endpoint, user_agent, enabled, created_at, updated_at
+       from public.push_subscriptions
+       where user_id = $1
+       order by created_at desc`,
+      [session.userId]
+    );
+    return NextResponse.json({ subscriptions: rows });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ subscriptions: data ?? [] });
 }
 
 export async function POST(req: NextRequest) {
@@ -50,30 +53,29 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid push subscription payload' }, { status: 400 });
   }
 
-  const admin = createAdminClient();
   const userAgent = req.headers.get('user-agent') ?? null;
 
-  const { data, error: upsertError } = await admin
-    .from('push_subscriptions')
-    .upsert(
-      {
-        user_id: session.userId,
-        endpoint: parsed.data.endpoint,
-        p256dh: parsed.data.keys.p256dh,
-        auth: parsed.data.keys.auth,
-        user_agent: userAgent,
-        enabled: true,
-      },
-      { onConflict: 'endpoint' }
-    )
-    .select('id, endpoint, enabled, created_at')
-    .single();
-
-  if (upsertError) {
-    return NextResponse.json({ error: upsertError.message }, { status: 500 });
+  try {
+    const { rows } = await dbQuery(
+      `insert into public.push_subscriptions (user_id, endpoint, p256dh, auth, user_agent, enabled)
+       values ($1, $2, $3, $4, $5, true)
+       on conflict (endpoint) do update
+         set user_id = excluded.user_id,
+             p256dh = excluded.p256dh,
+             auth = excluded.auth,
+             user_agent = excluded.user_agent,
+             enabled = true,
+             updated_at = now()
+       returning id, endpoint, enabled, created_at`,
+      [session.userId, parsed.data.endpoint, parsed.data.keys.p256dh, parsed.data.keys.auth, userAgent]
+    );
+    return NextResponse.json({ subscription: rows[0] });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ subscription: data });
 }
 
 export async function PATCH(req: NextRequest) {
@@ -86,22 +88,29 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
   }
 
-  const admin = createAdminClient();
-  let query = admin
-    .from('push_subscriptions')
-    .update({ enabled: parsed.data.enabled })
-    .eq('user_id', session.userId);
-
-  if (parsed.data.endpoint) {
-    query = query.eq('endpoint', parsed.data.endpoint);
+  try {
+    if (parsed.data.endpoint) {
+      await dbQuery(
+        `update public.push_subscriptions
+         set enabled = $1, updated_at = now()
+         where user_id = $2 and endpoint = $3`,
+        [parsed.data.enabled, session.userId, parsed.data.endpoint]
+      );
+    } else {
+      await dbQuery(
+        `update public.push_subscriptions
+         set enabled = $1, updated_at = now()
+         where user_id = $2`,
+        [parsed.data.enabled, session.userId]
+      );
+    }
+    return NextResponse.json({ ok: true, enabled: parsed.data.enabled });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  const { error: updateError } = await query;
-  if (updateError) {
-    return NextResponse.json({ error: updateError.message }, { status: 500 });
-  }
-
-  return NextResponse.json({ ok: true, enabled: parsed.data.enabled });
 }
 
 export async function DELETE(req: NextRequest) {
@@ -111,17 +120,20 @@ export async function DELETE(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const endpoint = typeof body?.endpoint === 'string' ? body.endpoint : null;
 
-  const admin = createAdminClient();
-  let query = admin.from('push_subscriptions').delete().eq('user_id', session.userId);
-
-  if (endpoint) {
-    query = query.eq('endpoint', endpoint);
+  try {
+    if (endpoint) {
+      await dbQuery(
+        `delete from public.push_subscriptions where user_id = $1 and endpoint = $2`,
+        [session.userId, endpoint]
+      );
+    } else {
+      await dbQuery(`delete from public.push_subscriptions where user_id = $1`, [session.userId]);
+    }
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  const { error: deleteError } = await query;
-  if (deleteError) {
-    return NextResponse.json({ error: deleteError.message }, { status: 500 });
-  }
-
-  return NextResponse.json({ ok: true });
 }

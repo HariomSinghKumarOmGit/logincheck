@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireApiAdmin } from '@/lib/auth';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 
 export async function GET(req: NextRequest) {
   const { error } = await requireApiAdmin();
@@ -10,21 +10,38 @@ export async function GET(req: NextRequest) {
   const limitParam = Number(req.nextUrl.searchParams.get('limit') ?? '50');
   const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 200) : 50;
 
-  const admin = createAdminClient();
-  let query = admin
-    .from('monitoring_logs')
-    .select('*, monitored_accounts(account_identifier, target_url)')
-    .order('checked_at', { ascending: false })
-    .limit(limit);
+  try {
+    const { rows } = accountId
+      ? await dbQuery(
+          `select ml.*, ma.account_identifier, ma.target_url
+           from public.monitoring_logs ml
+           left join public.monitored_accounts ma on ma.id = ml.account_id
+           where ml.account_id = $1
+           order by ml.checked_at desc
+           limit $2`,
+          [accountId, limit]
+        )
+      : await dbQuery(
+          `select ml.*, ma.account_identifier, ma.target_url
+           from public.monitoring_logs ml
+           left join public.monitored_accounts ma on ma.id = ml.account_id
+           order by ml.checked_at desc
+           limit $1`,
+          [limit]
+        );
 
-  if (accountId) {
-    query = query.eq('account_id', accountId);
+    const logs = rows.map(({ account_identifier, target_url, ...rest }) => ({
+      ...rest,
+      monitored_accounts: account_identifier
+        ? { account_identifier, target_url: target_url ?? '' }
+        : undefined,
+    }));
+
+    return NextResponse.json({ logs });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  const { data, error: fetchErr } = await query;
-  if (fetchErr) {
-    return NextResponse.json({ error: fetchErr.message }, { status: 500 });
-  }
-
-  return NextResponse.json({ logs: data ?? [] });
 }

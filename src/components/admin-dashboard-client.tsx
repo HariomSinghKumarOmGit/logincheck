@@ -20,7 +20,6 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -125,23 +124,12 @@ export function AdminDashboardClient({
   }, []);
 
   React.useEffect(() => {
-    const supabase = createClient();
-    const channel = supabase
-      .channel('admin-realtime')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'monitored_accounts' },
-        () => refreshAll()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'monitoring_settings' },
-        () => refreshAll()
-      )
-      .subscribe();
+    const timer = setInterval(() => {
+      void refreshAll();
+    }, 30_000);
 
     return () => {
-      supabase.removeChannel(channel);
+      clearInterval(timer);
     };
   }, [refreshAll]);
 

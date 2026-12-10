@@ -2,8 +2,8 @@
 
 import * as React from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { Activity, Clock, ExternalLink, History, RefreshCw } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/utils';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { PushManager } from '@/components/push-manager';
@@ -21,68 +21,29 @@ export function UserDashboardClient({
   initialLogs: MonitoringLog[];
   initialNotifications: NotificationItem[];
 }) {
+  const router = useRouter();
   const [accounts, setAccounts] = React.useState<MonitoredAccount[]>(initialAccounts);
   const [logs, setLogs] = React.useState<MonitoringLog[]>(initialLogs);
   const [notifications, setNotifications] = React.useState<NotificationItem[]>(initialNotifications);
 
   React.useEffect(() => {
-    const supabase = createClient();
+    setAccounts(initialAccounts);
+  }, [initialAccounts]);
 
-    const accountsChannel = supabase
-      .channel(`user-accounts:${userId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'monitored_accounts',
-          filter: `user_id=eq.${userId}`,
-        },
-        async () => {
-          const { data } = await supabase
-            .from('monitored_accounts')
-            .select(
-              'id, user_id, account_identifier, target_url, verification_method, status, monitoring_enabled, last_checked_at, last_verified_at, last_status_change_at, consecutive_failures, last_error, metadata, created_at, updated_at'
-            )
-            .eq('user_id', userId)
-            .order('created_at', { ascending: false });
-          if (data) setAccounts(data as MonitoredAccount[]);
+  React.useEffect(() => {
+    setLogs(initialLogs);
+  }, [initialLogs]);
 
-          const { data: recentLogs } = await supabase
-            .from('monitoring_logs')
-            .select('*, monitored_accounts(account_identifier, target_url)')
-            .order('checked_at', { ascending: false })
-            .limit(20);
-          if (recentLogs) setLogs(recentLogs as MonitoringLog[]);
-        }
-      )
-      .subscribe();
+  React.useEffect(() => {
+    setNotifications(initialNotifications);
+  }, [initialNotifications]);
 
-    const notifChannel = supabase
-      .channel(`user-notifs-preview:${userId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notifications',
-          filter: `user_id=eq.${userId}`,
-        },
-        async () => {
-          const res = await fetch('/api/notifications');
-          if (res.ok) {
-            const data = await res.json();
-            setNotifications((data.notifications ?? []).slice(0, 5));
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(accountsChannel);
-      supabase.removeChannel(notifChannel);
-    };
-  }, [userId]);
+  React.useEffect(() => {
+    const timer = setInterval(() => {
+      router.refresh();
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [userId, router]);
 
   return (
     <div className="space-y-6">

@@ -1,26 +1,26 @@
 import { NextResponse } from 'next/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 
 export async function GET() {
   try {
-    const admin = createAdminClient();
-    const { data: settings, error } = await admin
-      .from('monitoring_settings')
-      .select('is_paused, last_run_at, next_run_at, last_run_status, last_run_duration_ms')
-      .eq('id', 1)
-      .single();
+    const res = await dbQuery<{
+      is_paused: boolean;
+      last_run_at: string | null;
+      next_run_at: string | null;
+      last_run_status: string;
+      last_run_duration_ms: number | null;
+    }>(
+      `select is_paused, last_run_at, next_run_at, last_run_status, last_run_duration_ms
+       from public.monitoring_settings
+       where id = 1
+       limit 1`
+    );
 
-    if (error) {
-      return NextResponse.json(
-        { ok: false, status: 'degraded', error: error.message },
-        { status: 503 }
-      );
-    }
-
+    const settings = res.rows[0];
     return NextResponse.json({
       ok: true,
       status: settings?.is_paused ? 'paused' : 'healthy',
-      monitoring: settings,
+      monitoring: settings ?? null,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {

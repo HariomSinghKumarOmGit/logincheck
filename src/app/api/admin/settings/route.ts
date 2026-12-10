@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireApiAdmin } from '@/lib/auth';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 
 const settingsSchema = z.object({
   default_target_url: z.string().url().optional(),
@@ -16,18 +16,17 @@ export async function GET() {
   const { error } = await requireApiAdmin();
   if (error) return error;
 
-  const admin = createAdminClient();
-  const { data, error: fetchErr } = await admin
-    .from('monitoring_settings')
-    .select('*')
-    .eq('id', 1)
-    .single();
-
-  if (fetchErr) {
-    return NextResponse.json({ error: fetchErr.message }, { status: 500 });
+  try {
+    const { rows } = await dbQuery(
+      `select * from public.monitoring_settings where id = 1 limit 1`
+    );
+    return NextResponse.json({ settings: rows[0] ?? null });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ settings: data });
 }
 
 export async function PATCH(req: NextRequest) {
@@ -43,17 +42,27 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  const admin = createAdminClient();
-  const { data, error: updateErr } = await admin
-    .from('monitoring_settings')
-    .update(parsed.data)
-    .eq('id', 1)
-    .select('*')
-    .single();
-
-  if (updateErr) {
-    return NextResponse.json({ error: updateErr.message }, { status: 500 });
+  const entries = Object.entries(parsed.data).filter(([, v]) => v !== undefined);
+  if (entries.length === 0) {
+    return NextResponse.json({ error: 'No fields to update' }, { status: 400 });
   }
 
-  return NextResponse.json({ settings: data });
+  const setClauses = entries.map(([k], idx) => `${k} = $${idx + 1}`);
+  const values = entries.map(([, v]) => v);
+
+  try {
+    const { rows } = await dbQuery(
+      `update public.monitoring_settings
+       set ${setClauses.join(', ')}, updated_at = now()
+       where id = 1
+       returning *`,
+      values
+    );
+    return NextResponse.json({ settings: rows[0] });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
+  }
 }

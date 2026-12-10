@@ -2,7 +2,6 @@
 
 import * as React from 'react';
 import { Bell, Check, CheckCheck } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -27,25 +26,12 @@ export function NotificationsCenterClient({
   }, []);
 
   React.useEffect(() => {
-    const supabase = createClient();
-    const channel = supabase
-      .channel(`notif-center:${userId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notifications',
-          filter: `user_id=eq.${userId}`,
-        },
-        () => {
-          reload();
-        }
-      )
-      .subscribe();
+    const timer = setInterval(() => {
+      void reload();
+    }, 30_000);
 
     return () => {
-      supabase.removeChannel(channel);
+      clearInterval(timer);
     };
   }, [userId, reload]);
 

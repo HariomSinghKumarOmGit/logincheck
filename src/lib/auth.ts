@@ -1,6 +1,7 @@
+import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery, isDatabaseConfigured } from '@/lib/db';
+import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/session';
 import type { Profile } from '@/types/database';
 
 export async function getCurrentUserWithProfile(): Promise<{
@@ -8,28 +9,32 @@ export async function getCurrentUserWithProfile(): Promise<{
   email: string;
   profile: Profile;
 } | null> {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser();
+  if (!isDatabaseConfigured()) return null;
 
-  if (error || !user) return null;
+  const cookieStore = await cookies();
+  const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  const payload = await verifySessionToken(token);
+  if (!payload) return null;
 
-  const admin = createAdminClient();
-  const { data: profile } = await admin
-    .from('profiles')
-    .select('*')
-    .eq('id', user.id)
-    .single();
+  try {
+    const res = await dbQuery<Profile>(
+      `select id, email, full_name, role, monitoring_enabled, created_at, updated_at
+       from public.profiles
+       where id = $1
+       limit 1`,
+      [payload.userId]
+    );
+    const profile = res.rows[0];
+    if (!profile) return null;
 
-  if (!profile) return null;
-
-  return {
-    userId: user.id,
-    email: user.email ?? profile.email,
-    profile: profile as Profile,
-  };
+    return {
+      userId: profile.id,
+      email: profile.email,
+      profile,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function requireApiAuth() {

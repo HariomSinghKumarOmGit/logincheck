@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getCurrentUserWithProfile } from '@/lib/auth';
-import { createClient } from '@/lib/supabase/server';
+import { dbQuery } from '@/lib/db';
 import { AppShell } from '@/components/app-shell';
 import { UserDashboardClient } from '@/components/user-dashboard-client';
 import type { MonitoredAccount, MonitoringLog, NotificationItem } from '@/types/database';
@@ -11,37 +11,48 @@ export default async function DashboardPage() {
   const session = await getCurrentUserWithProfile();
   if (!session) redirect('/login');
 
-  const supabase = await createClient();
+  const [accountsRes, logsRes, notificationsRes] = await Promise.all([
+    dbQuery<MonitoredAccount>(
+      `select id, user_id, account_identifier, target_url, verification_method, status,
+              monitoring_enabled, last_checked_at, last_verified_at, last_status_change_at,
+              consecutive_failures, last_error, metadata, created_at, updated_at
+       from public.monitored_accounts
+       where user_id = $1
+       order by created_at desc`,
+      [session.userId]
+    ),
+    dbQuery<MonitoringLog & { account_identifier: string | null; target_url: string | null }>(
+      `select ml.*, ma.account_identifier, ma.target_url
+       from public.monitoring_logs ml
+       inner join public.monitored_accounts ma on ma.id = ml.account_id
+       where ma.user_id = $1
+       order by ml.checked_at desc
+       limit 20`,
+      [session.userId]
+    ),
+    dbQuery<NotificationItem>(
+      `select * from public.notifications
+       where user_id = $1
+       order by created_at desc
+       limit 5`,
+      [session.userId]
+    ),
+  ]);
 
-  // Column-level RLS prevents selecting encrypted_credentials; explicitly omit it
-  const { data: accounts } = await supabase
-    .from('monitored_accounts')
-    .select(
-      'id, user_id, account_identifier, target_url, verification_method, status, monitoring_enabled, last_checked_at, last_verified_at, last_status_change_at, consecutive_failures, last_error, metadata, created_at, updated_at'
-    )
-    .eq('user_id', session.userId)
-    .order('created_at', { ascending: false });
-
-  const { data: logs } = await supabase
-    .from('monitoring_logs')
-    .select('*, monitored_accounts(account_identifier, target_url)')
-    .order('checked_at', { ascending: false })
-    .limit(20);
-
-  const { data: notifications } = await supabase
-    .from('notifications')
-    .select('*')
-    .eq('user_id', session.userId)
-    .order('created_at', { ascending: false })
-    .limit(5);
+  const logs: MonitoringLog[] = logsRes.rows.map(({ account_identifier, target_url, ...rest }) => ({
+    ...rest,
+    monitored_accounts: account_identifier
+      ? { account_identifier, target_url: target_url ?? '' }
+      : undefined,
+  }));
 
   return (
     <AppShell profile={session.profile}>
       <UserDashboardClient
         userId={session.userId}
-        initialAccounts={(accounts ?? []) as MonitoredAccount[]}
-        initialLogs={(logs ?? []) as MonitoringLog[]}
-        initialNotifications={(notifications ?? []) as NotificationItem[]}
+        initialAccounts={accountsRes.rows}
+        initialLogs={logs}
+        initialNotifications={notificationsRes.rows}
       />
     </AppShell>
   );

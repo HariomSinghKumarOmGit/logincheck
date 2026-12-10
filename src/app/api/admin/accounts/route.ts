@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireApiAdmin } from '@/lib/auth';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 import { encryptCredentials } from '@/lib/crypto';
 
 const createAccountSchema = z.object({
@@ -21,27 +21,49 @@ export async function GET() {
   const { error } = await requireApiAdmin();
   if (error) return error;
 
-  const admin = createAdminClient();
-  const { data, error: fetchError } = await admin
-    .from('monitored_accounts')
-    .select(
-      'id, user_id, account_identifier, target_url, verification_method, status, monitoring_enabled, last_checked_at, last_verified_at, last_status_change_at, consecutive_failures, last_error, metadata, created_at, updated_at, encrypted_credentials, profiles(id, email, full_name, monitoring_enabled)'
-    )
-    .order('created_at', { ascending: false });
+  try {
+    const { rows } = await dbQuery(
+      `select ma.id, ma.user_id, ma.account_identifier, ma.target_url, ma.verification_method,
+              ma.status, ma.monitoring_enabled, ma.last_checked_at, ma.last_verified_at,
+              ma.last_status_change_at, ma.consecutive_failures, ma.last_error, ma.metadata,
+              ma.created_at, ma.updated_at, ma.encrypted_credentials,
+              p.id as profile_id, p.email as profile_email, p.full_name as profile_full_name,
+              p.monitoring_enabled as profile_monitoring_enabled
+       from public.monitored_accounts ma
+       left join public.profiles p on p.id = ma.user_id
+       order by ma.created_at desc`
+    );
 
-  if (fetchError) {
-    return NextResponse.json({ error: fetchError.message }, { status: 500 });
+    const sanitized = rows.map((row) => {
+      const {
+        encrypted_credentials,
+        profile_id,
+        profile_email,
+        profile_full_name,
+        profile_monitoring_enabled,
+        ...rest
+      } = row;
+      return {
+        ...rest,
+        has_credentials: Boolean(encrypted_credentials),
+        profiles: profile_id
+          ? {
+              id: profile_id,
+              email: profile_email,
+              full_name: profile_full_name,
+              monitoring_enabled: profile_monitoring_enabled,
+            }
+          : undefined,
+      };
+    });
+
+    return NextResponse.json({ accounts: sanitized });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  const sanitized = (data ?? []).map((row) => {
-    const { encrypted_credentials, ...rest } = row;
-    return {
-      ...rest,
-      has_credentials: Boolean(encrypted_credentials),
-    };
-  });
-
-  return NextResponse.json({ accounts: sanitized });
 }
 
 export async function POST(req: NextRequest) {
@@ -68,29 +90,31 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const admin = createAdminClient();
-  const { data: created, error: insertError } = await admin
-    .from('monitored_accounts')
-    .insert({
-      user_id: data.user_id,
-      account_identifier: data.account_identifier,
-      target_url: data.target_url,
-      verification_method: data.verification_method,
-      encrypted_credentials: encryptedCredentials,
-      monitoring_enabled: data.monitoring_enabled,
-      metadata: data.metadata ?? {},
-    })
-    .select(
-      'id, user_id, account_identifier, target_url, verification_method, status, monitoring_enabled, last_checked_at, last_verified_at, created_at'
-    )
-    .single();
+  try {
+    const { rows } = await dbQuery(
+      `insert into public.monitored_accounts
+         (user_id, account_identifier, target_url, verification_method, encrypted_credentials, monitoring_enabled, metadata)
+       values ($1, $2, $3, $4, $5, $6, $7::jsonb)
+       returning id, user_id, account_identifier, target_url, verification_method, status, monitoring_enabled, last_checked_at, last_verified_at, created_at`,
+      [
+        data.user_id,
+        data.account_identifier,
+        data.target_url,
+        data.verification_method,
+        encryptedCredentials,
+        data.monitoring_enabled,
+        JSON.stringify(data.metadata ?? {}),
+      ]
+    );
 
-  if (insertError) {
-    return NextResponse.json({ error: insertError.message }, { status: 500 });
+    return NextResponse.json(
+      { account: { ...rows[0], has_credentials: Boolean(encryptedCredentials) } },
+      { status: 201 }
+    );
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Database error' },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json(
-    { account: { ...created, has_credentials: Boolean(encryptedCredentials) } },
-    { status: 201 }
-  );
 }

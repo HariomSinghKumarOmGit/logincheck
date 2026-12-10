@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createAdminClient } from '@/lib/supabase/admin';
+import { dbQuery } from '@/lib/db';
 import { verifyAccountStatus, type VerificationResult } from '@/lib/monitoring/verifiers';
 import { dispatchStatusChangeNotifications } from '@/lib/notifications/service';
 import type {
@@ -68,19 +68,41 @@ export async function runMonitoringCycle(options: {
   const startTime = Date.now();
   const runId = crypto.randomUUID();
   const lockOwner = `${options.trigger}:${runId}`;
-  const admin = createAdminClient();
 
   // 1. Acquire distributed lock so overlapping cron/manual runs never collide
-  const { data: lockAcquired, error: lockError } = await admin.rpc('acquire_monitoring_lock', {
-    p_owner: lockOwner,
-    p_ttl_seconds: 110,
-  });
-
-  if (lockError || !lockAcquired) {
+  let lockAcquired = false;
+  try {
+    const lockRes = await dbQuery<{ id: number }>(
+      `update public.monitoring_settings
+       set lock_owner = $1,
+           lock_expires_at = now() + ($2 || ' seconds')::interval,
+           last_run_status = 'RUNNING'
+       where id = 1
+         and is_paused = false
+         and (lock_owner is null or lock_expires_at is null or lock_expires_at < now())
+       returning id`,
+      [lockOwner, '110']
+    );
+    lockAcquired = lockRes.rows.length > 0;
+  } catch (lockError) {
     return {
       runId,
       acquired: false,
-      reason: lockError ? lockError.message : 'Monitoring is paused or another run is active',
+      reason: lockError instanceof Error ? lockError.message : 'Failed to acquire lock',
+      total: 0,
+      active: 0,
+      blocked: 0,
+      unknown: 0,
+      notificationsSent: 0,
+      durationMs: Date.now() - startTime,
+    };
+  }
+
+  if (!lockAcquired) {
+    return {
+      runId,
+      acquired: false,
+      reason: 'Monitoring is paused or another run is active',
       total: 0,
       active: 0,
       blocked: 0,
@@ -98,29 +120,25 @@ export async function runMonitoringCycle(options: {
   let finalStatus: 'SUCCESS' | 'PARTIAL_FAILURE' | 'FAILED' = 'SUCCESS';
 
   try {
-    const { data: settingsData } = await admin
-      .from('monitoring_settings')
-      .select('*')
-      .eq('id', 1)
-      .single();
+    const settingsRes = await dbQuery<MonitoringSettings>(
+      `select * from public.monitoring_settings where id = 1 limit 1`
+    );
 
-    const settings = settingsData as MonitoringSettings | null;
+    const settings = settingsRes.rows[0] ?? null;
     const timeoutMs = settings?.request_timeout_ms ?? 10000;
     const maxRetries = settings?.max_retries ?? 2;
     const concurrencyLimit = settings?.concurrency_limit ?? 5;
 
     // Fetch all enabled accounts whose user also has monitoring_enabled = true
-    const { data: accounts, error: accountsError } = await admin
-      .from('monitored_accounts')
-      .select('*, profiles!inner(id, monitoring_enabled)')
-      .eq('monitoring_enabled', true)
-      .eq('profiles.monitoring_enabled', true);
+    const accountsRes = await dbQuery<MonitoredAccountWithCredentials>(
+      `select ma.*
+       from public.monitored_accounts ma
+       inner join public.profiles p on p.id = ma.user_id
+       where ma.monitoring_enabled = true
+         and p.monitoring_enabled = true`
+    );
 
-    if (accountsError) {
-      throw new Error(`Failed to fetch monitored accounts: ${accountsError.message}`);
-    }
-
-    const accountList = (accounts ?? []) as MonitoredAccountWithCredentials[];
+    const accountList = accountsRes.rows;
     total = accountList.length;
 
     await runWithConcurrency(accountList, concurrencyLimit, async (account) => {
@@ -133,34 +151,51 @@ export async function runMonitoringCycle(options: {
       else if (result.status === 'BLOCKED') blocked += 1;
       else unknown += 1;
 
-      const updatePayload: Record<string, unknown> = {
-        status: result.status,
-        last_checked_at: nowIso,
-        consecutive_failures: result.status === 'UNKNOWN' ? account.consecutive_failures + 1 : 0,
-        last_error: result.status === 'UNKNOWN' ? result.message : null,
-      };
+      const consecutiveFailures =
+        result.status === 'UNKNOWN' ? account.consecutive_failures + 1 : 0;
+      const lastError = result.status === 'UNKNOWN' ? result.message : null;
+      const lastVerifiedAt =
+        result.status === 'ACTIVE' || result.status === 'BLOCKED'
+          ? nowIso
+          : account.last_verified_at;
+      const lastStatusChangeAt = statusChanged ? nowIso : account.last_status_change_at;
 
-      if (result.status === 'ACTIVE' || result.status === 'BLOCKED') {
-        updatePayload.last_verified_at = nowIso;
-      }
+      await dbQuery(
+        `update public.monitored_accounts
+         set status = $1,
+             last_checked_at = $2,
+             consecutive_failures = $3,
+             last_error = $4,
+             last_verified_at = $5,
+             last_status_change_at = $6
+         where id = $7`,
+        [
+          result.status,
+          nowIso,
+          consecutiveFailures,
+          lastError,
+          lastVerifiedAt,
+          lastStatusChangeAt,
+          account.id,
+        ]
+      );
 
-      if (statusChanged) {
-        updatePayload.last_status_change_at = nowIso;
-      }
-
-      await admin.from('monitored_accounts').update(updatePayload).eq('id', account.id);
-
-      await admin.from('monitoring_logs').insert({
-        account_id: account.id,
-        run_id: runId,
-        previous_status: previousStatus,
-        status: result.status,
-        status_changed: statusChanged,
-        response_time_ms: result.responseTimeMs,
-        http_status: result.httpStatus,
-        message: result.message,
-        checked_at: nowIso,
-      });
+      await dbQuery(
+        `insert into public.monitoring_logs
+           (account_id, run_id, previous_status, status, status_changed, response_time_ms, http_status, message, checked_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          account.id,
+          runId,
+          previousStatus,
+          result.status,
+          statusChanged,
+          result.responseTimeMs,
+          result.httpStatus,
+          result.message,
+          nowIso,
+        ]
+      );
 
       // Notify only on state transition to ACTIVE (from non-active) or BLOCKED (from non-blocked)
       if (statusChanged && (result.status === 'ACTIVE' || result.status === 'BLOCKED')) {
@@ -184,19 +219,26 @@ export async function runMonitoringCycle(options: {
     console.error('[MonitoringEngine] Run failed:', err);
   } finally {
     const durationMs = Date.now() - startTime;
-    await admin.rpc('release_monitoring_lock', {
-      p_owner: lockOwner,
-      p_status: finalStatus,
-      p_duration_ms: durationMs,
-      p_summary: {
-        total,
-        active,
-        blocked,
-        unknown,
-        notificationsSent,
-        trigger: options.trigger,
-      },
+    const summaryJson = JSON.stringify({
+      total,
+      active,
+      blocked,
+      unknown,
+      notificationsSent,
+      trigger: options.trigger,
     });
+    await dbQuery(
+      `update public.monitoring_settings
+       set lock_owner = null,
+           lock_expires_at = null,
+           last_run_at = now(),
+           next_run_at = now() + (interval_seconds || ' seconds')::interval,
+           last_run_status = $2,
+           last_run_duration_ms = $3,
+           last_run_summary = $4::jsonb
+       where id = 1 and (lock_owner = $1 or lock_owner is null)`,
+      [lockOwner, finalStatus, durationMs, summaryJson]
+    );
   }
 
   return {
