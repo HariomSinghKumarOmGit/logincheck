@@ -81,7 +81,7 @@ export async function runMonitoringCycle(options: {
          and is_paused = false
          and (lock_owner is null or lock_expires_at is null or lock_expires_at < now())
        returning id`,
-      [lockOwner, '110']
+      [lockOwner, '55']
     );
     lockAcquired = lockRes.rows.length > 0;
   } catch (lockError) {

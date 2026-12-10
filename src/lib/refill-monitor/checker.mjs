@@ -202,7 +202,22 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
   await dismissModalIfOpen(page);
 
   const idInput = page.locator('input[placeholder="Enter player ID"]').first();
-  await idInput.waitFor({ state: 'visible', timeout: 12000 });
+  try {
+    await idInput.waitFor({ state: 'visible', timeout: 12000 });
+  } catch (err) {
+    if (page.url().includes('/login')) {
+      const ok = await ensureLoggedIn();
+      if (!ok) {
+        return {
+          outcome: 'AUTH_REQUIRED',
+          message: 'Session expired to /login while loading refill form. Please sign in or sync a fresh 1win login session.',
+        };
+      }
+      await idInput.waitFor({ state: 'visible', timeout: 12000 });
+    } else {
+      throw err;
+    }
+  }
   await idInput.fill('');
   await idInput.fill(playerId);
 
@@ -210,6 +225,15 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
   await searchBtn.click();
 
   await page.waitForTimeout(1200);
+  if (page.url().includes('/login')) {
+    const ok = await ensureLoggedIn();
+    if (!ok) {
+      return {
+        outcome: 'AUTH_REQUIRED',
+        message: 'Session redirected to /login after Search. Please sign in or sync a fresh 1win login session.',
+      };
+    }
+  }
   await searchBtn.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
 
   const amountInput = page.locator('input[placeholder^="min 150"]').first();
@@ -223,6 +247,22 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
 
   const confirmBtn = page.locator('button:has-text("Confirm")').first();
   await confirmBtn.waitFor({ state: 'visible', timeout: 8000 });
+
+  // Wait briefly if a refill toast from the previous ID check is still fading out,
+  // so prevTexts never suppresses an identical toast for the current ID.
+  const clearDeadline = Date.now() + 3000;
+  while (Date.now() < clearDeadline) {
+    const lingering = await readTopRightToast(page, new Set());
+    if (
+      !lingering ||
+      !/cash limit exceeded|cash id limit|user not allowed|can't make deposit|cant make deposit/i.test(
+        lingering
+      )
+    ) {
+      break;
+    }
+    await page.waitForTimeout(250);
+  }
 
   const prevTexts = await snapshotVisibleTopRightTexts(page);
   await confirmBtn.click();

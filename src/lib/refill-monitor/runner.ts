@@ -459,7 +459,7 @@ export async function triggerGitHubMonitorRun(): Promise<{ triggered: boolean; m
 
   return {
     triggered: true,
-    message: `Triggered GitHub Actions workflow on ${repo} (${branch}). Results will appear here in ~30-60s.`,
+    message: `Triggered GitHub Actions workflow on ${repo} (${branch}). First cycle results will appear in ~30-60s and continue every 1m.`,
   };
 }
 
@@ -480,13 +480,15 @@ async function runCycle(): Promise<void> {
     return;
   }
 
+  const cycleStartMs = Date.now();
   state.checkingNow = true;
   state.lastError = null;
   state.cycleCount += 1;
   const cycle = state.cycleCount;
 
   try {
-    for (const playerId of ids) {
+    for (let idx = 0; idx < ids.length; idx += 1) {
+      const playerId = ids[idx];
       if (!state.running) break;
       state.currentPlayerId = playerId;
 
@@ -545,7 +547,7 @@ async function runCycle(): Promise<void> {
         });
       }
 
-      if (state.running) {
+      if (state.running && idx < ids.length - 1) {
         await state.page.waitForTimeout(1000).catch(() => {});
       }
     }
@@ -555,7 +557,8 @@ async function runCycle(): Promise<void> {
     state.lastCycleAt = new Date().toISOString();
 
     if (state.running) {
-      const delayMs = state.config.intervalSeconds * 1000;
+      const cycleDurationMs = Date.now() - cycleStartMs;
+      const delayMs = Math.max(5_000, state.config.intervalSeconds * 1000 - cycleDurationMs);
       state.nextCycleAt = new Date(Date.now() + delayMs).toISOString();
       state.timer = setTimeout(() => {
         void runCycle();

@@ -38,7 +38,7 @@ export function UserDashboardClient({
       <div>
         <h2 className="text-2xl font-bold tracking-tight">My Account Status</h2>
         <p className="text-sm text-muted-foreground">
-          Live automated monitoring every 2 minutes. Updates appear automatically.
+          Live automated monitoring every 1 minute. Updates appear automatically.
         </p>
       </div>
 

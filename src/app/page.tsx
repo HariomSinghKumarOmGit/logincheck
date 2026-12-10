@@ -54,8 +54,8 @@ export default async function HomePage() {
           </h1>
 
           <p className="mx-auto max-w-2xl text-base text-muted-foreground">
-            Automated cloud worker checks every 2 minutes, encrypted credential storage at rest,
-            Supabase Realtime dashboards, and background Web Push notifications even when your
+            Automated cloud worker checks every 1 minute, encrypted credential storage at rest,
+            PostgreSQL-backed dashboards, and background Web Push notifications even when your
             browser is closed.
           </p>
 
@@ -84,9 +84,9 @@ export default async function HomePage() {
           <div className="grid gap-4 sm:grid-cols-3 pt-8 text-left">
             <div className="rounded-xl border border-border bg-card p-5">
               <Clock className="h-5 w-5 text-blue-500 mb-3" />
-              <h3 className="font-semibold text-sm">2-Minute Cloud Cron</h3>
+              <h3 className="font-semibold text-sm">1-Minute Cloud Cron</h3>
               <p className="mt-1 text-xs text-muted-foreground">
-                Distributed lock-protected worker runs every 2 minutes independently of any open
+                Distributed lock-protected worker runs every 1 minute independently of any open
                 browser tab.
               </p>
             </div>

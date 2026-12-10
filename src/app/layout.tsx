@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: 'AccountPulse — Cloud Automated Account Status Monitoring',
   description:
-    'Production cloud-hosted account status monitoring platform with 2-minute automated checks, Supabase Realtime, and Web Push notifications.',
+    'Production cloud-hosted account status monitoring platform with 1-minute automated checks and Web Push notifications.',
   manifest: '/manifest.webmanifest',
 };
 

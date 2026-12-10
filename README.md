@@ -8,7 +8,7 @@ A production-ready, cloud-hosted account monitoring platform built with **Next.j
 
 1. **Admin Console (`/admin`)**: Manage users, assign account IDs and target verification URLs, store AES-256-GCM encrypted credentials at rest, inspect monitoring health, and trigger manual checks.
 2. **Cloud Monitoring Engine (`src/lib/monitoring/engine.ts`)**:
-   - Invoked every 2 minutes by Vercel Cron (`GET /api/cron/monitor` with `CRON_SECRET`) or an external scheduler.
+   - Invoked every 1 minute via GitHub Actions (`.github/workflows/account-monitor.yml`), Vercel Cron (`GET /api/cron/monitor` with `CRON_SECRET`), or an external scheduler.
    - Uses PostgreSQL distributed locking (`acquire_monitoring_lock` / `release_monitoring_lock`) to prevent overlapping runs.
    - Checks all enabled accounts with bounded concurrency, strict request timeouts, and exponential backoff retries for transient `UNKNOWN` errors.
    - Records every check in `monitoring_logs` and updates `monitored_accounts`.
@@ -83,22 +83,22 @@ To test the monitoring engine without an external API, assign an account with:
 
 ---
 
-## 4. Vercel Deployment & 2-Minute Cron
+## 4. Vercel Deployment & 1-Minute Cron
 
 1. Push this repository to GitHub.
 2. Import the repository in **Vercel** and add all environment variables from `.env.example`.
-3. `vercel.json` is preconfigured to invoke `/api/cron/monitor` every 2 minutes:
+3. `vercel.json` is configured with a daily fallback cron (`0 0 * * *`) for Vercel Hobby plan compatibility, while `.github/workflows/account-monitor.yml` and `.github/workflows/refill-monitor.yml` run every 5 minutes and loop internally every **1 minute** (5 cycles per run):
    ```json
    {
      "crons": [
        {
          "path": "/api/cron/monitor",
-         "schedule": "*/2 * * * *"
+         "schedule": "0 0 * * *"
        }
      ]
    }
    ```
-   > **Note**: Vercel Pro/Enterprise supports `*/2 * * * *` cron schedules natively. If deploying on Vercel Hobby (which limits Vercel Cron to daily), use any external cloud scheduler (e.g. GitHub Actions, Upstash QStash, or cron-job.org) to send a `GET` request every 2 minutes to `https://your-app.vercel.app/api/cron/monitor` with header `Authorization: Bearer <CRON_SECRET>`.
+   > **Note**: On Vercel Pro/Enterprise you can also set `*/1 * * * *` directly in `vercel.json`. On Vercel Hobby, GitHub Actions (`.github/workflows/account-monitor.yml` with `CRON_SECRET` and `APP_URL`) triggers `GET /api/cron/monitor` every 1 minute.
 
 ---
 

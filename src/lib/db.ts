@@ -135,7 +135,7 @@ export async function ensureSchema(): Promise<void> {
         create table if not exists public.monitoring_settings (
           id integer primary key default 1 check (id = 1),
           default_target_url text not null default 'https://example.com/api/account-status',
-          interval_seconds integer not null default 120 check (interval_seconds >= 30),
+          interval_seconds integer not null default 60 check (interval_seconds >= 30),
           request_timeout_ms integer not null default 10000 check (request_timeout_ms >= 1000),
           max_retries integer not null default 2 check (max_retries >= 0 and max_retries <= 5),
           concurrency_limit integer not null default 5 check (concurrency_limit >= 1 and concurrency_limit <= 20),
@@ -150,6 +150,8 @@ export async function ensureSchema(): Promise<void> {
           lock_expires_at timestamptz,
           updated_at timestamptz not null default now()
         );
+
+        alter table public.monitoring_settings alter column interval_seconds set default 60;
 
         insert into public.monitoring_settings (id)
         values (1)

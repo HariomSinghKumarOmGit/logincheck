@@ -357,7 +357,7 @@ export function AdminDashboardClient({
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Admin Console</h2>
           <p className="text-sm text-muted-foreground">
-            Manage users, encrypted account credentials, and the 2-minute cloud monitoring engine.
+            Manage users, encrypted account credentials, and the 1-minute cloud monitoring engine.
           </p>
         </div>
 
@@ -812,7 +812,7 @@ export function AdminDashboardClient({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium">Interval (seconds)</label>
+                  <label className="text-xs font-medium">Interval (seconds, min 30s)</label>
                   <Input
                     type="number"
                     min={30}

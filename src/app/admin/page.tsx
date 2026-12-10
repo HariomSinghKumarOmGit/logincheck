@@ -118,7 +118,7 @@ export default async function AdminPage() {
   const fallbackSettings: MonitoringSettings = settings ?? {
     id: 1,
     default_target_url: 'https://example.com/api/account-status',
-    interval_seconds: 120,
+    interval_seconds: 60,
     request_timeout_ms: 10000,
     max_retries: 2,
     concurrency_limit: 5,

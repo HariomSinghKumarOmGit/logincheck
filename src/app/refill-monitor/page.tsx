@@ -265,7 +265,7 @@ export default function RefillMonitorPage() {
       if (cancelled) return;
       const snap = snapshotRef.current;
       const isActiveLocal = Boolean(snap?.running || snap?.checkingNow);
-      const baseDelay = isActiveLocal ? 2500 : 15000;
+      const baseDelay = isActiveLocal ? 2500 : snap?.cloudEnabled ? 10000 : 15000;
       const backoffDelay =
         consecutiveErrorsRef.current > 0
           ? Math.min(30000, baseDelay * Math.pow(2, Math.min(2, consecutiveErrorsRef.current)))
@@ -712,7 +712,11 @@ export default function RefillMonitorPage() {
                   variant={isRunning ? 'default' : 'outline'}
                   className={isRunning ? 'bg-emerald-600 text-white border-transparent' : ''}
                 >
-                  {isRunning ? (snapshot?.checkingNow ? 'Checking...' : 'Running (1m loop)') : 'Stopped'}
+                  {isRunning
+                    ? snapshot?.checkingNow
+                      ? 'Checking...'
+                      : `Running (${(snapshot?.config.intervalSeconds ?? 60) === 60 ? '1m' : `${snapshot?.config.intervalSeconds ?? 60}s`} loop)`
+                    : 'Stopped'}
                 </Badge>
               </>
             )}
@@ -730,7 +734,7 @@ export default function RefillMonitorPage() {
               </div>
               <p className="mt-0.5 text-blue-200/90">
                 Local Chrome GUI cannot run directly on Vercel serverless functions, so automated checks run on{' '}
-                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) on cron schedule.
+                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) every 1 minute (5 cycles per 5-minute cron window).
                 IDs, amounts, and logs saved here sync automatically with GitHub Actions via Postgres.
               </p>
             </div>
@@ -968,7 +972,7 @@ export default function RefillMonitorPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Interval (sec)</label>
+                  <label className="text-xs font-medium text-muted-foreground">Interval (sec, min 10)</label>
                   <Input
                     type="number"
                     min={10}

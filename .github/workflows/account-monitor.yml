@@ -2,8 +2,16 @@ name: AccountPulse API Cron Monitor
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # GitHub Actions minimum schedule frequency is every 5 minutes (offset avoids :00/:05 queue spikes);
+    # the step triggers /api/cron/monitor once every 60 seconds across the 5-minute window.
+    - cron: '1-59/5 * * * *'
   workflow_dispatch:
+    inputs:
+      cycles:
+        description: 'Number of 1-minute cycles to run (default 5)'
+        required: false
+        default: '5'
+        type: string
 
 concurrency:
   group: accountpulse-api-cron
@@ -18,21 +26,37 @@ jobs:
         env:
           APP_URL: ${{ secrets.APP_URL || vars.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          INPUT_CYCLES: ${{ inputs.cycles }}
         run: |
           BASE_URL="${APP_URL:-https://logincheck-seven.vercel.app}"
           if [ -z "${CRON_SECRET}" ]; then
             echo "CRON_SECRET secret is not configured; skipping /api/cron/monitor call."
             exit 0
           fi
-          CYCLES=5
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            CYCLES=1
+          CYCLES="${INPUT_CYCLES:-5}"
+          if ! [[ "${CYCLES}" =~ ^[0-9]+$ ]] || [ "${CYCLES}" -lt 1 ]; then
+            CYCLES=5
           fi
+          SUCCESS_COUNT=0
           for i in $(seq 1 "${CYCLES}"); do
+            CYCLE_START=$(date +%s)
             echo "[$(date -u +%H:%M:%SZ)] Triggering /api/cron/monitor (cycle ${i}/${CYCLES})"
-            curl -fsSL -H "Authorization: Bearer ${CRON_SECRET}" "${BASE_URL%/}/api/cron/monitor"
+            if curl -fsSL -H "Authorization: Bearer ${CRON_SECRET}" "${BASE_URL%/}/api/cron/monitor"; then
+              SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+            else
+              echo "Warning: /api/cron/monitor failed on cycle ${i}/${CYCLES}"
+            fi
             echo ""
             if [ "${i}" -lt "${CYCLES}" ]; then
-              sleep 60
+              ELAPSED=$(( $(date +%s) - CYCLE_START ))
+              WAIT_SEC=$(( 60 - ELAPSED ))
+              if [ "${WAIT_SEC}" -lt 5 ]; then
+                WAIT_SEC=5
+              fi
+              sleep "${WAIT_SEC}"
             fi
           done
+          if [ "${SUCCESS_COUNT}" -eq 0 ]; then
+            echo "All ${CYCLES} /api/cron/monitor cycles failed."
+            exit 1
+          fi

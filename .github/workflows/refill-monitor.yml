@@ -2,8 +2,9 @@ name: 1win Refill Monitor Cron
 
 on:
   schedule:
-    # GitHub Actions minimum cron interval is every 5 minutes
-    - cron: '*/5 * * * *'
+    # GitHub Actions minimum schedule frequency is every 5 minutes (offset avoids :00/:05 queue spikes);
+    # the script loops internally every interval_seconds (default 60s = 1 min, as low as 10s) for ~4.5m.
+    - cron: '1-59/5 * * * *'
   workflow_dispatch:
     inputs:
       ids:
@@ -19,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      loop_duration_seconds:
+        description: 'Loop duration in seconds (275 = ~5 one-minute cycles; 0 = single check)'
+        required: false
+        default: '275'
+        type: string
 
 concurrency:
   group: refill-monitor-cron
@@ -78,8 +84,9 @@ jobs:
           TELEGRAM_DEFAULT_CHAT_ID: ${{ secrets.TELEGRAM_DEFAULT_CHAT_ID }}
           REFILL_MONITOR_IDS: ${{ inputs.ids || vars.REFILL_MONITOR_IDS }}
           REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
+          LOOP_INTERVAL_SECONDS: ${{ vars.LOOP_INTERVAL_SECONDS }}
           FORCE_RUN: ${{ inputs.force_run }}
-          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '250' || '0' }}
+          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '275' || inputs.loop_duration_seconds || '275' }}
         run: |
           if command -v xvfb-run >/dev/null 2>&1; then
             xvfb-run --auto-servernum --server-args="-screen 0 1366x850x24" node scripts/refill-monitor-ci.mjs
