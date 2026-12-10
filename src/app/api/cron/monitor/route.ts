@@ -9,7 +9,8 @@ function isValidCronRequest(req: NextRequest): boolean {
   if (!cronSecret) return false;
 
   const authHeader = req.headers.get('authorization');
-  return authHeader === `Bearer ${cronSecret}`;
+  const querySecret = req.nextUrl.searchParams.get('secret');
+  return authHeader === `Bearer ${cronSecret}` || querySecret === cronSecret;
 }
 
 export async function GET(req: NextRequest) {
