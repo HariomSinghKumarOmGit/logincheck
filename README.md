@@ -1,36 +1,108 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# AccountPulse — Cloud-Based Automated Account Status Monitoring System
 
-## Getting Started
+A production-ready, cloud-hosted account monitoring platform built with **Next.js (App Router + TypeScript)**, **Tailwind CSS**, **Supabase (PostgreSQL, Auth, RLS, Realtime)**, **Vercel Cron Jobs**, and **Web Push API (VAPID + Service Worker)**.
 
-First, run the development server:
+---
+
+## Architecture Overview
+
+1. **Admin Console (`/admin`)**: Manage users, assign account IDs and target verification URLs, store AES-256-GCM encrypted credentials at rest, inspect monitoring health, and trigger manual checks.
+2. **Cloud Monitoring Engine (`src/lib/monitoring/engine.ts`)**:
+   - Invoked every 2 minutes by Vercel Cron (`GET /api/cron/monitor` with `CRON_SECRET`) or an external scheduler.
+   - Uses PostgreSQL distributed locking (`acquire_monitoring_lock` / `release_monitoring_lock`) to prevent overlapping runs.
+   - Checks all enabled accounts with bounded concurrency, strict request timeouts, and exponential backoff retries for transient `UNKNOWN` errors.
+   - Records every check in `monitoring_logs` and updates `monitored_accounts`.
+   - **Never** performs any automated action on `BLOCKED` accounts—records status and notifies dashboard users.
+   - **Deduplicated Notifications**: Only sends an `ACTIVE` alert when transitioning from a non-active state to `ACTIVE`.
+3. **User Dashboard (`/dashboard`) & Notification Center (`/notifications`)**:
+   - Strictly isolated per user via PostgreSQL Row Level Security (RLS) and column-level `REVOKE SELECT (encrypted_credentials)`.
+   - Real-time updates via Supabase Realtime.
+   - Multi-device browser Web Push notifications via `public/sw.js`.
+
+---
+
+## 1. Environment Variables
+
+Copy `.env.example` to `.env.local` (and configure the same variables in Vercel):
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+cp .env.example .env.local
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Generate required secrets:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+# 32-byte AES-256-GCM encryption key (64 hex chars)
+openssl rand -hex 32
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+# Cron endpoint bearer secret
+openssl rand -hex 24
 
-## Learn More
+# Web Push VAPID keys
+npx web-push generate-vapid-keys
+```
 
-To learn more about Next.js, take a look at the following resources:
+---
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## 2. Supabase Setup
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+1. Create a new Supabase project.
+2. Open the **SQL Editor** in Supabase and run the entire contents of:
+   - `supabase/migrations/001_initial_schema.sql`
+3. This creates:
+   - Tables: `profiles`, `monitored_accounts`, `monitoring_logs`, `notifications`, `push_subscriptions`, `monitoring_settings`
+   - Indexes, `updated_at` triggers, and `handle_new_user()` auth trigger
+   - Atomic lock RPCs (`acquire_monitoring_lock`, `release_monitoring_lock`)
+   - Column-level `REVOKE SELECT (encrypted_credentials)` + strict RLS policies
+   - Supabase Realtime publication on `notifications`, `monitored_accounts`, and `monitoring_settings`
+4. **Create your first Admin user**:
+   - In Supabase Dashboard → **Authentication → Users → Add User**, create your admin account.
+   - Then run in SQL Editor:
+     ```sql
+     update public.profiles set role = 'admin' where email = 'your-admin@example.com';
+     ```
 
-## Deploy on Vercel
+---
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## 3. Local Development
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm install
+npm run dev
+```
+
+Visit `http://localhost:3000`.
+
+### Built-in Test Endpoint
+To test the monitoring engine without an external API, assign an account with:
+- **Target URL**: `https://your-app.vercel.app/api/mock-status` (or `http://localhost:3000/api/mock-status` locally)
+- **Account ID**:
+  - `acct_demo` → returns `ACTIVE`
+  - `acct_blocked_demo` → returns `BLOCKED`
+  - `acct_unknown_demo` → returns `503 UNKNOWN`
+
+---
+
+## 4. Vercel Deployment & 2-Minute Cron
+
+1. Push this repository to GitHub.
+2. Import the repository in **Vercel** and add all environment variables from `.env.example`.
+3. `vercel.json` is preconfigured to invoke `/api/cron/monitor` every 2 minutes:
+   ```json
+   {
+     "crons": [
+       {
+         "path": "/api/cron/monitor",
+         "schedule": "*/2 * * * *"
+       }
+     ]
+   }
+   ```
+   > **Note**: Vercel Pro/Enterprise supports `*/2 * * * *` cron schedules natively. If deploying on Vercel Hobby (which limits Vercel Cron to daily), use any external cloud scheduler (e.g. GitHub Actions, Upstash QStash, or cron-job.org) to send a `GET` request every 2 minutes to `https://your-app.vercel.app/api/cron/monitor` with header `Authorization: Bearer <CRON_SECRET>`.
+
+---
+
+## 5. Future Extensibility
+
+- **Notification Channels (`src/lib/notifications/channels.ts`)**: Ready-to-implement `TelegramNotificationChannel`, `EmailNotificationChannel`, and `WhatsAppNotificationChannel` classes behind the `NotificationChannel` interface.
+- **Verification Strategies (`src/lib/monitoring/verifiers.ts`)**: Add new authorized API/webhook verification strategies to `strategies` without changing the core engine.
