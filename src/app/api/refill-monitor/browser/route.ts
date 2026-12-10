@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { closeLoginBrowser, openLoginBrowser } from '@/lib/refill-monitor/runner';
+import {
+  closeLoginBrowser,
+  getAutomationSupport,
+  getMonitorSnapshot,
+  openLoginBrowser,
+} from '@/lib/refill-monitor/runner';
 
 export async function POST(req: NextRequest) {
   try {
@@ -8,6 +13,15 @@ export async function POST(req: NextRequest) {
       const snapshot = await closeLoginBrowser();
       return NextResponse.json(snapshot);
     }
+
+    const support = getAutomationSupport();
+    if (!support.supported) {
+      return NextResponse.json(
+        { ...getMonitorSnapshot(), error: support.reason ?? 'Browser automation is unavailable.' },
+        { status: 400 }
+      );
+    }
+
     const snapshot = await openLoginBrowser();
     return NextResponse.json(snapshot);
   } catch (err) {

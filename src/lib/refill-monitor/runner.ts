@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
 
 export type CheckOutcome = 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED';
 
@@ -29,6 +30,8 @@ export interface MonitorConfig {
 }
 
 export interface MonitorSnapshot {
+  supported: boolean;
+  unsupportedReason: string | null;
   browserOpen: boolean;
   running: boolean;
   checkingNow: boolean;
@@ -61,9 +64,37 @@ interface InternalState {
 }
 
 const TARGET_URL = 'https://1win.win/home/refill';
-const PROFILE_DIR = path.join(process.cwd(), '.chrome-refill-profile');
-const STATE_FILE = path.join(process.cwd(), '.refill-monitor-state.json');
 const MAX_LOGS = 150;
+
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NETLIFY
+  );
+}
+
+function getProfileDir(): string {
+  const base = isServerlessRuntime() ? os.tmpdir() : process.cwd();
+  return path.join(/*turbopackIgnore: true*/ base, '.chrome-refill-profile');
+}
+
+function getStateFile(): string {
+  const base = isServerlessRuntime() ? os.tmpdir() : process.cwd();
+  return path.join(/*turbopackIgnore: true*/ base, '.refill-monitor-state.json');
+}
+
+export function getAutomationSupport(): { supported: boolean; reason: string | null } {
+  if (isServerlessRuntime()) {
+    return {
+      supported: false,
+      reason:
+        'Chrome browser automation is unavailable on Vercel serverless hosting (no GUI display or persistent local Chrome session). Run this app locally (`npm run dev`) at http://localhost:3000/refill-monitor to open Chrome and run the monitor.',
+    };
+  }
+  return { supported: true, reason: null };
+}
 
 const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -83,8 +114,9 @@ function findChromeExecutable(): string | undefined {
 
 function loadSavedConfig(): MonitorConfig {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as Partial<MonitorConfig>;
+    const stateFile = getStateFile();
+    if (fs.existsSync(/*turbopackIgnore: true*/ stateFile)) {
+      const raw = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ stateFile, 'utf-8')) as Partial<MonitorConfig>;
       return {
         ids: Array.isArray(raw.ids) ? raw.ids.map(String).filter(Boolean) : ['22187128', '2338464'],
         amount: typeof raw.amount === 'number' && raw.amount > 0 ? raw.amount : 1000,
@@ -104,7 +136,7 @@ function loadSavedConfig(): MonitorConfig {
 
 function saveConfig(config: MonitorConfig): void {
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    fs.writeFileSync(/*turbopackIgnore: true*/ getStateFile(), JSON.stringify(config, null, 2), 'utf-8');
   } catch {
     // Non-fatal persistence error
   }
@@ -149,7 +181,10 @@ function pushLog(entry: Omit<CheckLogEntry, 'id' | 'timestamp'>): CheckLogEntry 
 
 export function getMonitorSnapshot(): MonitorSnapshot {
   const state = getState();
+  const support = getAutomationSupport();
   return {
+    supported: support.supported,
+    unsupportedReason: support.reason,
     browserOpen: Boolean(state.context && state.page && !state.page.isClosed()),
     running: state.running,
     checkingNow: state.checkingNow,
@@ -200,6 +235,12 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
   const state = getState();
   state.lastError = null;
 
+  const support = getAutomationSupport();
+  if (!support.supported) {
+    state.lastError = support.reason;
+    throw new Error(support.reason ?? 'Browser automation is unavailable in this environment.');
+  }
+
   if (state.context && state.page && !state.page.isClosed()) {
     await state.page.bringToFront();
     if (!state.page.url().includes('1win.win')) {
@@ -208,8 +249,9 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
     return getMonitorSnapshot();
   }
 
+  const { chromium } = await import('playwright-core');
   const executablePath = findChromeExecutable();
-  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+  const context = await chromium.launchPersistentContext(getProfileDir(), {
     executablePath,
     headless: false,
     viewport: null,
@@ -517,6 +559,12 @@ async function runCycle(): Promise<void> {
 export async function startMonitorLoop(): Promise<MonitorSnapshot> {
   const state = getState();
   state.lastError = null;
+
+  const support = getAutomationSupport();
+  if (!support.supported) {
+    state.lastError = support.reason;
+    throw new Error(support.reason ?? 'Browser automation is unavailable in this environment.');
+  }
 
   if (!state.page || state.page.isClosed()) {
     await openLoginBrowser();

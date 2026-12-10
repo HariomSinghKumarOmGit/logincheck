@@ -42,6 +42,8 @@ interface AlertEvent {
 }
 
 interface MonitorSnapshot {
+  supported?: boolean;
+  unsupportedReason?: string | null;
   browserOpen: boolean;
   running: boolean;
   checkingNow: boolean;
@@ -58,6 +60,16 @@ interface MonitorSnapshot {
   alertCount: number;
   logs: CheckLogEntry[];
   lastError: string | null;
+}
+
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  const text = await res.text().catch(() => '');
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
 }
 
 function playAlertChime(audioCtxRef: React.MutableRefObject<AudioContext | null>) {
@@ -137,7 +149,8 @@ export default function RefillMonitorPage() {
   const [busy, setBusy] = React.useState(false);
   const [soundEnabled, setSoundEnabled] = React.useState(true);
   const [notifPermission, setNotifPermission] = React.useState<NotificationPermission>('default');
-  const [feedback, setFeedback] = React.useState<string | null>(null);
+  const [feedback, setFeedback] = React.useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [apiError, setApiError] = React.useState<string | null>(null);
 
   const audioCtxRef = React.useRef<AudioContext | null>(null);
   const lastHandledAlertIdRef = React.useRef<string | null>(null);
@@ -161,8 +174,12 @@ export default function RefillMonitorPage() {
   const fetchSnapshot = React.useCallback(async () => {
     try {
       const res = await fetch('/api/refill-monitor', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as MonitorSnapshot;
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setApiError(data?.error ?? `Monitor API returned HTTP ${res.status}.`);
+        return;
+      }
+      setApiError(null);
       setSnapshot(data);
 
       if (!initializedInputsRef.current) {
@@ -192,34 +209,41 @@ export default function RefillMonitorPage() {
         }
       }
     } catch {
-      // Ignore transient poll errors
+      setApiError('Unable to reach monitor API.');
     }
   }, [soundEnabled]);
 
   React.useEffect(() => {
     if (typeof window !== 'undefined' && 'Notification' in window) {
-      setNotifPermission(Notification.permission);
+      queueMicrotask(() => setNotifPermission(Notification.permission));
     }
-    void fetchSnapshot();
+    const initTimer = setTimeout(() => {
+      void fetchSnapshot();
+    }, 0);
     const timer = setInterval(() => {
       void fetchSnapshot();
     }, 2000);
-    return () => clearInterval(timer);
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(timer);
+    };
   }, [fetchSnapshot]);
 
   const handleRequestNotifications = async () => {
     unlockAudio();
     if (!('Notification' in window)) {
-      setFeedback('Browser notifications are not supported in this browser.');
+      setFeedback({ type: 'error', text: 'Browser notifications are not supported in this browser.' });
       return;
     }
     const perm = await Notification.requestPermission();
     setNotifPermission(perm);
-    setFeedback(
-      perm === 'granted'
-        ? 'Browser notifications enabled for this device.'
-        : 'Notification permission was denied.'
-    );
+    setFeedback({
+      type: perm === 'granted' ? 'success' : 'error',
+      text:
+        perm === 'granted'
+          ? 'Browser notifications enabled for this device.'
+          : 'Notification permission was denied.',
+    });
   };
 
   const handleTestAlert = () => {
@@ -231,7 +255,7 @@ export default function RefillMonitorPage() {
       'Test Alert — 1win Refill Monitor',
       'Cash limit exceeded notification + sound test succeeded.'
     );
-    setFeedback('Triggered test sound + browser notification.');
+    setFeedback({ type: 'success', text: 'Triggered test sound + browser notification.' });
   };
 
   const handleOpenBrowser = async () => {
@@ -244,13 +268,25 @@ export default function RefillMonitorPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'open' }),
       });
-      const data = (await res.json()) as MonitorSnapshot & { error?: string };
-      if (!res.ok) {
-        setFeedback(data.error ?? 'Failed to open Chrome window.');
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        if (data?.config) setSnapshot(data);
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to open Chrome window (HTTP ${res.status}).`,
+        });
       } else {
         setSnapshot(data);
-        setFeedback('Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring.');
+        setFeedback({
+          type: 'success',
+          text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring.',
+        });
       }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to open Chrome window.',
+      });
     } finally {
       setBusy(false);
     }
@@ -274,9 +310,24 @@ export default function RefillMonitorPage() {
           intervalSeconds,
         }),
       });
-      const data = (await res.json()) as MonitorSnapshot;
-      setSnapshot(data);
-      setFeedback(`Saved ${ids.length} player ID(s), amount ${amount} NPR, every ${intervalSeconds}s.`);
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to save settings (HTTP ${res.status}).`,
+        });
+      } else {
+        setSnapshot(data);
+        setFeedback({
+          type: 'success',
+          text: `Saved ${ids.length} player ID(s), amount ${amount} NPR, every ${intervalSeconds}s.`,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save settings.',
+      });
     } finally {
       setBusy(false);
     }
@@ -306,13 +357,25 @@ export default function RefillMonitorPage() {
           intervalSeconds,
         }),
       });
-      const data = (await res.json()) as MonitorSnapshot & { error?: string };
-      if (!res.ok) {
-        setFeedback(data.error ?? 'Failed to start monitoring.');
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        if (data?.config) setSnapshot(data);
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to start monitoring (HTTP ${res.status}).`,
+        });
       } else {
         setSnapshot(data);
-        setFeedback('Monitoring started. Running continuously until you click Stop.');
+        setFeedback({
+          type: 'success',
+          text: 'Monitoring started. Running continuously until you click Stop.',
+        });
       }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to start monitoring.',
+      });
     } finally {
       setBusy(false);
     }
@@ -327,9 +390,21 @@ export default function RefillMonitorPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'stop' }),
       });
-      const data = (await res.json()) as MonitorSnapshot;
-      setSnapshot(data);
-      setFeedback('Monitoring stopped.');
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to stop monitoring (HTTP ${res.status}).`,
+        });
+      } else {
+        setSnapshot(data);
+        setFeedback({ type: 'success', text: 'Monitoring stopped.' });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to stop monitoring.',
+      });
     } finally {
       setBusy(false);
     }
@@ -364,6 +439,7 @@ export default function RefillMonitorPage() {
 
   const isRunning = snapshot?.running ?? false;
   const browserOpen = snapshot?.browserOpen ?? false;
+  const isSupported = snapshot?.supported ?? true;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -404,10 +480,37 @@ export default function RefillMonitorPage() {
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
+        {snapshot?.supported === false && snapshot.unsupportedReason && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200 flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-amber-100">Local Desktop Required</div>
+              <p className="mt-0.5 text-amber-200/90">{snapshot.unsupportedReason}</p>
+            </div>
+          </div>
+        )}
+
+        {apiError && (
+          <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+            <span>{apiError}</span>
+          </div>
+        )}
+
         {feedback && (
-          <div className="rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
-            <span>{feedback}</span>
+          <div
+            className={`rounded-xl border px-4 py-3 text-sm flex items-center gap-2 ${
+              feedback.type === 'error'
+                ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                : 'border-border bg-card text-foreground'
+            }`}
+          >
+            {feedback.type === 'error' ? (
+              <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
+            )}
+            <span>{feedback.text}</span>
           </div>
         )}
 
@@ -433,7 +536,7 @@ export default function RefillMonitorPage() {
                   type="button"
                   variant="outline"
                   onClick={handleOpenBrowser}
-                  disabled={busy}
+                  disabled={busy || !isSupported}
                   className="w-full justify-start gap-2"
                 >
                   <Globe className="h-4 w-4" />
@@ -444,7 +547,7 @@ export default function RefillMonitorPage() {
                   <Button
                     type="button"
                     onClick={handleStart}
-                    disabled={busy}
+                    disabled={busy || !isSupported}
                     className="w-full gap-2 bg-emerald-600 text-white hover:bg-emerald-700"
                   >
                     <Play className="h-4 w-4" />
