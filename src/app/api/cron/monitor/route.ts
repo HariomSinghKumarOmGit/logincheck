@@ -19,7 +19,7 @@ export async function GET(req: NextRequest) {
   }
 
   const summary = await runMonitoringCycle({ trigger: 'cron' });
-  return NextResponse.json(summary, { status: summary.acquired ? 200 : 409 });
+  return NextResponse.json(summary, { status: 200 });
 }
 
 export async function POST(req: NextRequest) {
