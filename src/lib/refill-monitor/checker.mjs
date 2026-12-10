@@ -26,15 +26,21 @@ export async function readTopRightToast(page, previousTexts) {
 
     const all = Array.from(document.querySelectorAll('div, section, aside, p, span'));
     for (const el of all) {
+      if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
         continue;
       }
 
       const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 18) continue;
+      if (rect.width < 40 || rect.height < 18 || rect.width > vw * 0.45) continue;
 
-      const isTopRight = rect.top >= -5 && rect.top <= 220 && rect.right >= vw * 0.55;
+      const isTopRight =
+        rect.top >= -5 &&
+        rect.top <= 220 &&
+        rect.left >= vw * 0.5 &&
+        rect.right >= vw * 0.65;
       const isToastClass =
         el.getAttribute('role') === 'alert' ||
         /toast|notify|notification|alert|snackbar/i.test(String(el.className));
@@ -44,8 +50,15 @@ export async function readTopRightToast(page, previousTexts) {
       const text = el.innerText?.trim();
       if (!text || text.length > 220) continue;
 
-      // Skip persistent page header elements in the top right (user profile, Home link)
-      if (/^Mr Khush/i.test(text) || /^ID \d+$/i.test(text) || text === 'Home') continue;
+      // Skip persistent page header elements and confirmation modal text
+      if (
+        /^Mr Khush/i.test(text) ||
+        /^ID \d+$/i.test(text) ||
+        text === 'Home' ||
+        /do you really want to fund/i.test(text)
+      ) {
+        continue;
+      }
 
       if (!prev.has(text)) {
         candidates.push(text);
