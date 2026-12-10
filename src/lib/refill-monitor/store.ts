@@ -1,6 +1,6 @@
 import { dbQuery, isDatabaseConfigured } from '@/lib/db';
 import { encryptText } from '@/lib/crypto';
-import { sendWebPushToUsers } from '@/lib/notifications/push';
+import { sendWebPushToAllEnabled } from '@/lib/notifications/push';
 import { optionalChannels } from '@/lib/notifications/channels';
 import type { CheckOutcome } from './types';
 
@@ -290,27 +290,26 @@ export async function updateCloudRefillRunMeta(meta: {
 }
 
 export async function dispatchRefillAlertNotifications(alert: StoredRefillAlert): Promise<void> {
-  if (!isDatabaseConfigured()) return;
-
   const title = `Cash Limit Exceeded — ID ${alert.playerId}`;
   const body = `Amount: ${alert.amount} NPR — "${alert.message}"`;
 
   try {
-    const { rows } = await dbQuery<{ user_id: string }>(
-      `select distinct user_id from public.push_subscriptions where enabled = true`
-    );
-    const userIds = rows.map((r) => r.user_id).filter(Boolean);
+    let userIds: string[] = [];
+    if (isDatabaseConfigured()) {
+      const { rows } = await dbQuery<{ user_id: string | null }>(
+        `select distinct user_id from public.push_subscriptions where enabled = true and user_id is not null`
+      );
+      userIds = rows.map((r) => r.user_id).filter((id): id is string => Boolean(id));
+    }
 
     await Promise.all([
-      userIds.length > 0
-        ? sendWebPushToUsers(userIds, {
-            title,
-            body,
-            tag: `refill-alert-${alert.playerId}`,
-            url: '/refill-monitor',
-            type: 'ACTIVE',
-          })
-        : Promise.resolve(),
+      sendWebPushToAllEnabled({
+        title,
+        body,
+        tag: `refill-alert-${alert.alertId}`,
+        url: '/refill-monitor',
+        type: 'ACTIVE',
+      }),
       ...optionalChannels
         .filter((ch) => ch.isEnabled())
         .map((ch) =>

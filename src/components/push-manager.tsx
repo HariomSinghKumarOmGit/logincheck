@@ -4,58 +4,43 @@ import * as React from 'react';
 import { Bell, BellOff, Send, Smartphone, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushStatus,
+  isPushExplicitlyDisabled,
+  sendTestWebPush,
+  type PushStatusResult,
+} from '@/lib/push-client';
+import type { PushScope } from '@/types/database';
 
-function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
-  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const rawData = window.atob(base64);
-  const buffer = new ArrayBuffer(rawData.length);
-  const outputArray = new Uint8Array(buffer);
-  for (let i = 0; i < rawData.length; ++i) {
-    outputArray[i] = rawData.charCodeAt(i);
-  }
-  return outputArray;
-}
-
-export function PushManager() {
-  const [supported, setSupported] = React.useState(true);
-  const [permission, setPermission] = React.useState<NotificationPermission>('default');
-  const [isSubscribed, setIsSubscribed] = React.useState(false);
-  const [deviceCount, setDeviceCount] = React.useState(0);
+export function PushManager({ scope = 'account' }: { scope?: PushScope }) {
+  const [status, setStatus] = React.useState<PushStatusResult | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [feedback, setFeedback] = React.useState<string | null>(null);
 
   const refreshState = React.useCallback(async () => {
+    let next = await getPushStatus(scope);
+
     if (
-      typeof window === 'undefined' ||
-      !('serviceWorker' in navigator) ||
-      !('PushManager' in window) ||
-      !('Notification' in window)
+      next.supported &&
+      next.permission === 'granted' &&
+      next.vapidConfigured &&
+      !next.isSubscribed &&
+      !isPushExplicitlyDisabled(scope)
     ) {
-      setSupported(false);
-      return;
-    }
-
-    setPermission(Notification.permission);
-
-    try {
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      const sub = await reg.pushManager.getSubscription();
-      setIsSubscribed(Boolean(sub));
-
-      const res = await fetch('/api/push/subscribe');
-      if (res.ok) {
-        const data = await res.json();
-        const enabledSubs = (data.subscriptions ?? []).filter(
-          (s: { enabled: boolean }) => s.enabled
-        );
-        setDeviceCount(enabledSubs.length);
+      const syncResult = await enablePushNotifications({
+        scope,
+        requestPermission: false,
+      });
+      if (syncResult.ok) {
+        next = await getPushStatus(scope);
       }
-    } catch {
-      // Ignore registration error on unsupported environments
     }
-  }, []);
+
+    setStatus(next);
+  }, [scope]);
 
   React.useEffect(() => {
     queueMicrotask(() => {
@@ -67,49 +52,18 @@ export function PushManager() {
     setLoading(true);
     setFeedback(null);
     try {
-      const vapidKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
-      if (!vapidKey) {
-        setFeedback('VAPID public key is not configured on this deployment.');
-        return;
-      }
-
-      const perm = await Notification.requestPermission();
-      setPermission(perm);
-      if (perm !== 'granted') {
-        setFeedback('Notification permission was not granted.');
-        return;
-      }
-
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      await navigator.serviceWorker.ready;
-
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidKey),
-        });
-      }
-
-      const json = sub.toJSON();
-      const res = await fetch('/api/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          endpoint: json.endpoint,
-          keys: json.keys,
-        }),
+      const result = await enablePushNotifications({
+        scope,
+        requestPermission: true,
       });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        setFeedback(err.error ?? 'Failed to save push subscription.');
-        return;
-      }
-
-      setIsSubscribed(true);
-      setFeedback('Push notifications enabled for this device.');
       await refreshState();
+      if (!result.ok) {
+        setFeedback(result.error ?? 'Failed to enable push notifications.');
+      } else {
+        setFeedback(
+          'Push notifications enabled for this device. Alerts will appear natively even when this tab is closed.'
+        );
+      }
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Failed to enable push notifications.');
     } finally {
@@ -121,23 +75,9 @@ export function PushManager() {
     setLoading(true);
     setFeedback(null);
     try {
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      const sub = await reg?.pushManager.getSubscription();
-      const endpoint = sub?.endpoint;
-
-      if (sub) {
-        await sub.unsubscribe();
-      }
-
-      await fetch('/api/push/subscribe', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ endpoint }),
-      });
-
-      setIsSubscribed(false);
-      setFeedback('Push notifications disabled on this device.');
+      await disablePushNotifications(scope);
       await refreshState();
+      setFeedback('Push notifications disabled on this device.');
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Failed to disable push notifications.');
     } finally {
@@ -149,12 +89,17 @@ export function PushManager() {
     setTesting(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/push/test', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        setFeedback(data.error ?? 'Failed to send test notification.');
+      const targetUrl = scope === 'admin' ? '/admin' : scope === 'refill' ? '/refill-monitor' : '/dashboard';
+      const result = await sendTestWebPush({
+        url: targetUrl,
+        endpoint: status?.endpoint,
+      });
+      if (!result.ok) {
+        setFeedback(result.error ?? 'Failed to send test push notification.');
       } else {
-        setFeedback(`Test push sent to ${data.sent ?? 0} device(s).`);
+        setFeedback(
+          `Test push sent to ${result.sent} device(s). Native OS notification should appear immediately.`
+        );
       }
     } catch {
       setFeedback('Network error while sending test push.');
@@ -162,6 +107,11 @@ export function PushManager() {
       setTesting(false);
     }
   };
+
+  const supported = status?.supported ?? true;
+  const permission = status?.permission ?? 'default';
+  const isSubscribed = status?.isSubscribed ?? false;
+  const deviceCount = status?.deviceCount ?? 0;
 
   return (
     <Card>
@@ -173,7 +123,7 @@ export function PushManager() {
               Web Push Notifications
             </CardTitle>
             <CardDescription className="mt-1">
-              Receive instant browser alerts when an account becomes ACTIVE or BLOCKED, even when
+              Receive instant native browser alerts when status changes are detected, even when
               this tab is closed.
             </CardDescription>
           </div>
@@ -187,7 +137,10 @@ export function PushManager() {
         {!supported ? (
           <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Web Push is not supported in this browser or context (requires HTTPS).</span>
+            <span>
+              {status?.unsupportedReason ??
+                'Web Push is not supported in this browser or context (requires HTTPS).'}
+            </span>
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-3">
@@ -213,6 +166,13 @@ export function PushManager() {
               </Button>
             )}
           </div>
+        )}
+
+        {status && status.supported && !status.vapidConfigured && (
+          <p className="text-xs text-amber-600 dark:text-amber-400">
+            VAPID keys are not configured on the server yet (set NEXT_PUBLIC_VAPID_PUBLIC_KEY and
+            VAPID_PRIVATE_KEY).
+          </p>
         )}
 
         {feedback && <p className="text-xs text-muted-foreground">{feedback}</p>}

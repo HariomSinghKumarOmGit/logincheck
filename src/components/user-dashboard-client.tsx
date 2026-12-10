@@ -108,7 +108,7 @@ export function UserDashboardClient({
       )}
 
       {/* Web Push Controls */}
-      <PushManager />
+      <PushManager scope="account" />
 
       {/* History & Recent Notifications */}
       <div className="grid gap-6 lg:grid-cols-2">

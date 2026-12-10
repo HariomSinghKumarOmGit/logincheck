@@ -520,7 +520,7 @@ export function AdminDashboardClient({
             </Card>
           </div>
 
-          <PushManager />
+          <PushManager scope="admin" />
         </div>
       )}
 
@@ -864,7 +864,7 @@ export function AdminDashboardClient({
             </CardContent>
           </Card>
 
-          <PushManager />
+          <PushManager scope="admin" />
         </div>
       )}
 

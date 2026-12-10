@@ -76,13 +76,16 @@ export interface NotificationItem {
   created_at: string;
 }
 
+export type PushScope = 'account' | 'admin' | 'refill';
+
 export interface PushSubscriptionRecord {
   id: string;
-  user_id: string;
+  user_id: string | null;
   endpoint: string;
   p256dh: string;
   auth: string;
   user_agent: string | null;
+  scope?: PushScope;
   enabled: boolean;
   created_at: string;
   updated_at: string;

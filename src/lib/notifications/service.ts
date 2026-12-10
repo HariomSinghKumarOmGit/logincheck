@@ -79,31 +79,34 @@ export async function dispatchStatusChangeNotifications({
     return 0;
   }
 
-  // Send Web Push to assigned user and admins separately so message matches role
+  // Send Web Push to assigned user and admins (including public-admin scope) separately
   const assignedIncluded = insertedUserIds.includes(account.user_id);
   const adminOnlyIds = insertedUserIds.filter((id) => id !== account.user_id);
+  const pushTagSuffix = Date.now();
 
   await Promise.all([
     assignedIncluded
       ? sendWebPushToUsers([account.user_id], {
           title,
           body: userMessage,
-          tag: `account-${account.id}-${newStatus}`,
+          tag: `account-${account.id}-${newStatus}-${pushTagSuffix}`,
           url: '/dashboard',
           type,
           accountId: account.id,
         })
       : Promise.resolve(),
-    adminOnlyIds.length > 0
-      ? sendWebPushToUsers(adminOnlyIds, {
-          title,
-          body: adminMessage,
-          tag: `account-${account.id}-${newStatus}`,
-          url: '/admin',
-          type,
-          accountId: account.id,
-        })
-      : Promise.resolve(),
+    sendWebPushToUsers(
+      adminOnlyIds,
+      {
+        title,
+        body: adminMessage,
+        tag: `account-${account.id}-${newStatus}-${pushTagSuffix}`,
+        url: '/admin',
+        type,
+        accountId: account.id,
+      },
+      { includeAdminScope: true }
+    ),
     ...optionalChannels
       .filter((ch) => ch.isEnabled())
       .map((ch) =>

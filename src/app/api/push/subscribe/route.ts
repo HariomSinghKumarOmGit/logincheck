@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { requireApiAuth } from '@/lib/auth';
-import { dbQuery } from '@/lib/db';
+import { getCurrentUserWithProfile } from '@/lib/auth';
+import {
+  deletePushSubscription,
+  getPublicVapidInfo,
+  getPushSubscriptionSummary,
+  setPushSubscriptionEnabled,
+  upsertPushSubscription,
+} from '@/lib/notifications/push';
 import { checkRateLimit } from '@/lib/rate-limit';
 
 const subscribeSchema = z.object({
@@ -10,6 +16,7 @@ const subscribeSchema = z.object({
     p256dh: z.string().min(1),
     auth: z.string().min(1),
   }),
+  scope: z.enum(['account', 'admin', 'refill']).optional(),
 });
 
 const toggleSchema = z.object({
@@ -17,32 +24,52 @@ const toggleSchema = z.object({
   enabled: z.boolean(),
 });
 
-export async function GET() {
-  const { error, session } = await requireApiAuth();
-  if (error || !session) return error;
+function getClientKey(req: NextRequest, userId: string | null): string {
+  if (userId) return userId;
+  const forwarded = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return forwarded || req.headers.get('x-real-ip') || 'anonymous';
+}
+
+export async function GET(req: NextRequest) {
+  const session = await getCurrentUserWithProfile();
+  const endpoint = req.nextUrl.searchParams.get('endpoint');
+  const scope = req.nextUrl.searchParams.get('scope');
+  const vapid = getPublicVapidInfo();
 
   try {
-    const { rows } = await dbQuery(
-      `select id, endpoint, user_agent, enabled, created_at, updated_at
-       from public.push_subscriptions
-       where user_id = $1
-       order by created_at desc`,
-      [session.userId]
-    );
-    return NextResponse.json({ subscriptions: rows });
+    const summary = await getPushSubscriptionSummary({
+      userId: session?.userId ?? null,
+      endpoint,
+      scope,
+    });
+
+    return NextResponse.json({
+      vapidConfigured: vapid.configured,
+      vapidPublicKey: vapid.publicKey,
+      vapidSource: vapid.source,
+      dbConfigured: vapid.dbConfigured,
+      authenticated: Boolean(session),
+      ...summary,
+    });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Database error' },
+      {
+        error: err instanceof Error ? err.message : 'Database error',
+        vapidConfigured: vapid.configured,
+        vapidPublicKey: vapid.publicKey,
+        vapidSource: vapid.source,
+        dbConfigured: vapid.dbConfigured,
+      },
       { status: 500 }
     );
   }
 }
 
 export async function POST(req: NextRequest) {
-  const { error, session } = await requireApiAuth();
-  if (error || !session) return error;
+  const session = await getCurrentUserWithProfile();
+  const clientKey = getClientKey(req, session?.userId ?? null);
 
-  const rl = checkRateLimit(`push-sub:${session.userId}`, 20, 60_000);
+  const rl = checkRateLimit(`push-sub:${clientKey}`, 30, 60_000);
   if (!rl.allowed) {
     return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
   }
@@ -53,23 +80,35 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid push subscription payload' }, { status: 400 });
   }
 
+  const vapid = getPublicVapidInfo();
+  if (!vapid.configured) {
+    return NextResponse.json(
+      {
+        error:
+          'Web Push VAPID keys are not configured on the server (set NEXT_PUBLIC_VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY).',
+      },
+      { status: 503 }
+    );
+  }
+
+  const requestedScope = parsed.data.scope;
+  const resolvedScope =
+    !session && requestedScope === 'account'
+      ? 'refill'
+      : requestedScope ?? (session ? (session.profile.role === 'admin' ? 'admin' : 'account') : 'refill');
+
   const userAgent = req.headers.get('user-agent') ?? null;
 
   try {
-    const { rows } = await dbQuery(
-      `insert into public.push_subscriptions (user_id, endpoint, p256dh, auth, user_agent, enabled)
-       values ($1, $2, $3, $4, $5, true)
-       on conflict (endpoint) do update
-         set user_id = excluded.user_id,
-             p256dh = excluded.p256dh,
-             auth = excluded.auth,
-             user_agent = excluded.user_agent,
-             enabled = true,
-             updated_at = now()
-       returning id, endpoint, enabled, created_at`,
-      [session.userId, parsed.data.endpoint, parsed.data.keys.p256dh, parsed.data.keys.auth, userAgent]
-    );
-    return NextResponse.json({ subscription: rows[0] });
+    const subscription = await upsertPushSubscription({
+      userId: session?.userId ?? null,
+      endpoint: parsed.data.endpoint,
+      p256dh: parsed.data.keys.p256dh,
+      auth: parsed.data.keys.auth,
+      userAgent,
+      scope: resolvedScope,
+    });
+    return NextResponse.json({ subscription, subscribed: true });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Database error' },
@@ -79,8 +118,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const { error, session } = await requireApiAuth();
-  if (error || !session) return error;
+  const session = await getCurrentUserWithProfile();
 
   const body = await req.json().catch(() => null);
   const parsed = toggleSchema.safeParse(body);
@@ -88,22 +126,19 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
   }
 
+  if (!session && !parsed.data.endpoint) {
+    return NextResponse.json(
+      { error: 'Subscription endpoint is required when unauthenticated.' },
+      { status: 400 }
+    );
+  }
+
   try {
-    if (parsed.data.endpoint) {
-      await dbQuery(
-        `update public.push_subscriptions
-         set enabled = $1, updated_at = now()
-         where user_id = $2 and endpoint = $3`,
-        [parsed.data.enabled, session.userId, parsed.data.endpoint]
-      );
-    } else {
-      await dbQuery(
-        `update public.push_subscriptions
-         set enabled = $1, updated_at = now()
-         where user_id = $2`,
-        [parsed.data.enabled, session.userId]
-      );
-    }
+    await setPushSubscriptionEnabled({
+      userId: session?.userId ?? null,
+      endpoint: parsed.data.endpoint,
+      enabled: parsed.data.enabled,
+    });
     return NextResponse.json({ ok: true, enabled: parsed.data.enabled });
   } catch (err) {
     return NextResponse.json(
@@ -114,21 +149,23 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const { error, session } = await requireApiAuth();
-  if (error || !session) return error;
+  const session = await getCurrentUserWithProfile();
 
   const body = await req.json().catch(() => null);
   const endpoint = typeof body?.endpoint === 'string' ? body.endpoint : null;
 
+  if (!session && !endpoint) {
+    return NextResponse.json(
+      { error: 'Subscription endpoint is required when unauthenticated.' },
+      { status: 400 }
+    );
+  }
+
   try {
-    if (endpoint) {
-      await dbQuery(
-        `delete from public.push_subscriptions where user_id = $1 and endpoint = $2`,
-        [session.userId, endpoint]
-      );
-    } else {
-      await dbQuery(`delete from public.push_subscriptions where user_id = $1`, [session.userId]);
-    }
+    await deletePushSubscription({
+      userId: session?.userId ?? null,
+      endpoint,
+    });
     return NextResponse.json({ ok: true });
   } catch (err) {
     return NextResponse.json(
