@@ -3,7 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import type { BrowserContext, Page } from 'playwright-core';
 import { isDatabaseConfigured } from '@/lib/db';
-import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry, waitForAuthOrRefillReady } from './checker.mjs';
+import {
+  TARGET_URL,
+  attemptCredentialLogin,
+  checkSingleId,
+  forceCredentialRelogin,
+  gotoWithRetry,
+  waitForAuthOrRefillReady,
+} from './checker.mjs';
 import type { CheckOutcome } from './types';
 import {
   clearCloudRefillCredentials,
@@ -87,9 +94,11 @@ interface InternalState {
   logs: CheckLogEntry[];
   lastError: string | null;
   localCredentials: { loginId: string; password: string } | null;
+  lastFreshLoginAtMs: number;
 }
 
 const MAX_LOGS = 150;
+const RELOGIN_INTERVAL_MS = 40 * 60 * 1000;
 
 function isServerlessRuntime(): boolean {
   return Boolean(
@@ -202,6 +211,7 @@ function getState(): InternalState {
       logs: [],
       lastError: null,
       localCredentials: null,
+      lastFreshLoginAtMs: 0,
     };
   }
   return globalForMonitor.__refillMonitorState;
@@ -544,6 +554,9 @@ export async function loginWithMonitorCredentials(input?: {
       }
       throw new Error(reason);
     }
+    state.lastFreshLoginAtMs = Date.now();
+  } else if (state.lastFreshLoginAtMs === 0) {
+    state.lastFreshLoginAtMs = Date.now();
   }
 
   if (isDatabaseConfigured() && state.context) {
@@ -640,21 +653,60 @@ async function runCycle(): Promise<void> {
   const creds = await resolveMonitorCredentials().catch(() => null);
 
   try {
+    if (
+      creds?.loginId &&
+      creds?.password &&
+      state.lastFreshLoginAtMs > 0 &&
+      Date.now() - state.lastFreshLoginAtMs >= RELOGIN_INTERVAL_MS
+    ) {
+      const reloginRes = await forceCredentialRelogin(state.page, creds.loginId, creds.password);
+      if (reloginRes.ok) {
+        state.lastFreshLoginAtMs = Date.now();
+        if (isDatabaseConfigured() && state.context) {
+          const freshState = await state.context.storageState().catch(() => null);
+          if (freshState) {
+            await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+          }
+        }
+      }
+    }
+
     for (let idx = 0; idx < ids.length; idx += 1) {
       const playerId = ids[idx];
       if (!state.running) break;
       state.currentPlayerId = playerId;
 
       try {
-        const result = await checkSingleId(state.page, playerId, state.config.amount, {
+        let result = await checkSingleId(state.page, playerId, state.config.amount, {
           loginEmail: creds?.loginId,
           loginPassword: creds?.password,
         });
 
-        if (result.reauthenticated && isDatabaseConfigured() && state.context) {
-          const freshState = await state.context.storageState().catch(() => null);
-          if (freshState) {
-            await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+        if (result.outcome === 'AUTH_REQUIRED' && creds?.loginId && creds?.password) {
+          const reloginRes = await forceCredentialRelogin(state.page, creds.loginId, creds.password);
+          if (reloginRes.ok) {
+            state.lastFreshLoginAtMs = Date.now();
+            result = await checkSingleId(state.page, playerId, state.config.amount, {
+              loginEmail: creds.loginId,
+              loginPassword: creds.password,
+              _reauthenticated: true,
+            });
+          } else {
+            result = {
+              outcome: 'AUTH_REQUIRED',
+              message: reloginRes.reason || result.message,
+              reauthenticated: false,
+            };
+          }
+        }
+
+        if (result.reauthenticated) {
+          state.lastFreshLoginAtMs = Date.now();
+          if (isDatabaseConfigured() && state.context) {
+            const freshState = await state.context.storageState().catch(() => null);
+            if (freshState) {
+              await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+            }
           }
         }
         pushLocalLog({

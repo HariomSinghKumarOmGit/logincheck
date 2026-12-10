@@ -4,7 +4,17 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { chromium } from 'playwright-core';
 import { sendNotification, setVapidDetails } from 'web-push';
-import { TARGET_URL, attemptCredentialLogin, checkSingleId, gotoWithRetry, waitForAuthOrRefillReady } from '../src/lib/refill-monitor/checker.mjs';
+import {
+  TARGET_URL,
+  attemptCredentialLogin,
+  checkSingleId,
+  forceCredentialRelogin,
+  gotoWithRetry,
+  isAuthenticatedShellVisible,
+  waitForAuthOrRefillReady,
+} from '../src/lib/refill-monitor/checker.mjs';
+
+const RELOGIN_INTERVAL_MS = 40 * 60 * 1000;
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -109,6 +119,7 @@ async function ensureRefillTables(pool) {
     alter table public.refill_monitor_state add column if not exists encrypted_login_credentials text;
     alter table public.refill_monitor_state add column if not exists login_hint text;
     alter table public.refill_monitor_state add column if not exists credentials_updated_at timestamptz;
+    alter table public.refill_monitor_state add column if not exists last_login_at timestamptz;
 
     insert into public.refill_monitor_state (id)
     values (1)
@@ -262,19 +273,30 @@ function readLocalFileConfig() {
   }
 }
 
-async function persistStorageState(pool, context) {
+async function persistStorageState(pool, context, options = {}) {
   if (!pool || !getEncryptionKey()) return;
   try {
     const freshState = await context.storageState();
     const encrypted = encryptText(JSON.stringify(freshState));
     if (encrypted) {
-      await pool.query(
-        `update public.refill_monitor_state
-         set encrypted_storage_state = $1,
-             session_updated_at = now()
-         where id = 1`,
-        [encrypted]
-      );
+      if (options.markFreshLogin) {
+        await pool.query(
+          `update public.refill_monitor_state
+           set encrypted_storage_state = $1,
+               session_updated_at = now(),
+               last_login_at = now()
+           where id = 1`,
+          [encrypted]
+        );
+      } else {
+        await pool.query(
+          `update public.refill_monitor_state
+           set encrypted_storage_state = $1,
+               session_updated_at = now()
+           where id = 1`,
+          [encrypted]
+        );
+      }
     }
   } catch (err) {
     console.warn('[RefillMonitor CI] Failed to refresh storageState:', err);
@@ -495,17 +517,27 @@ async function main() {
       });
       const page = await context.newPage();
       await gotoWithRetry(page, TARGET_URL);
-      await waitForAuthOrRefillReady(page, 5000);
+      const readyState = await waitForAuthOrRefillReady(page, 6000);
 
-      let authenticated = !page.url().includes('/login');
+      let authenticated =
+        !page.url().includes('/login') &&
+        (readyState === 'refill' || (await isAuthenticatedShellVisible(page)));
       const wasInitiallyUnauthenticated = !authenticated;
+      let lastFreshLoginAtMs = dbRow?.last_login_at
+        ? new Date(dbRow.last_login_at).getTime()
+        : dbRow?.session_updated_at
+          ? new Date(dbRow.session_updated_at).getTime()
+          : 0;
 
       if (!authenticated && loginEmail && loginPassword) {
         console.log('[RefillMonitor CI] Session missing or expired; logging in with saved 1win credentials...');
-        const loginRes = await attemptCredentialLogin(page, loginEmail, loginPassword);
+        const loginRes = page.url().includes('/login')
+          ? await attemptCredentialLogin(page, loginEmail, loginPassword)
+          : await forceCredentialRelogin(page, loginEmail, loginPassword);
         if (loginRes.ok) {
           authenticated = true;
-          await persistStorageState(pool, context);
+          lastFreshLoginAtMs = Date.now();
+          await persistStorageState(pool, context, { markFreshLogin: true });
           if (pool) {
             await pool.query(
               `update public.refill_monitor_state set last_error = null, updated_at = now() where id = 1`
@@ -568,13 +600,61 @@ async function main() {
         lastError = null;
         const results = [];
 
+        // Proactive 40-minute re-login so the 1win session stays fresh
+        if (
+          loginEmail &&
+          loginPassword &&
+          lastFreshLoginAtMs > 0 &&
+          Date.now() - lastFreshLoginAtMs >= RELOGIN_INTERVAL_MS
+        ) {
+          console.log('[RefillMonitor CI] 40-minute scheduled re-login triggered; refreshing 1win session...');
+          const reloginRes = await forceCredentialRelogin(page, loginEmail, loginPassword);
+          if (reloginRes.ok) {
+            authenticated = true;
+            lastFreshLoginAtMs = Date.now();
+            await persistStorageState(pool, context, { markFreshLogin: true });
+            console.log('[RefillMonitor CI] 40-minute scheduled re-login succeeded.');
+          } else {
+            console.warn(
+              `[RefillMonitor CI] 40-minute scheduled re-login failed: ${reloginRes.reason || 'unknown error'}`
+            );
+            if (page.url().includes('/login')) {
+              authenticated = false;
+              lastError =
+                reloginRes.reason || '40-minute scheduled re-login failed on /login.';
+            }
+          }
+        }
+
         for (let idx = 0; idx < ids.length; idx += 1) {
           const playerId = ids[idx];
           try {
-            const result = await checkSingleId(page, playerId, amount, {
+            let result = await checkSingleId(page, playerId, amount, {
               loginEmail,
               loginPassword,
             });
+
+            if (result.outcome === 'AUTH_REQUIRED' && loginEmail && loginPassword) {
+              console.log(`[RefillMonitor CI] Auth required on ID=${playerId}; attempting automatic re-login...`);
+              const reloginRes = await forceCredentialRelogin(page, loginEmail, loginPassword);
+              if (reloginRes.ok) {
+                authenticated = true;
+                lastFreshLoginAtMs = Date.now();
+                await persistStorageState(pool, context, { markFreshLogin: true });
+                result = await checkSingleId(page, playerId, amount, {
+                  loginEmail,
+                  loginPassword,
+                  _reauthenticated: true,
+                });
+              } else {
+                result = {
+                  outcome: 'AUTH_REQUIRED',
+                  message: reloginRes.reason || result.message,
+                  reauthenticated: false,
+                };
+              }
+            }
+
             results.push({ playerId, ...result });
             console.log(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} outcome=${result.outcome} msg=${result.message}`);
 
@@ -606,11 +686,13 @@ async function main() {
 
             if (result.reauthenticated) {
               authenticated = true;
-              await persistStorageState(pool, context);
+              lastFreshLoginAtMs = Date.now();
+              await persistStorageState(pool, context, { markFreshLogin: true });
             } else if (!authenticated && !page.url().includes('/login')) {
               authenticated = true;
               if (wasInitiallyUnauthenticated) {
-                await persistStorageState(pool, context);
+                lastFreshLoginAtMs = Date.now();
+                await persistStorageState(pool, context, { markFreshLogin: true });
               }
             }
           } catch (err) {

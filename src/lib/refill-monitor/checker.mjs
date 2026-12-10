@@ -105,6 +105,8 @@ export async function beginToastCapture(page) {
       /^ID \d+$/i.test(text) ||
       /^Home$/i.test(text) ||
       /^NPR\s*[\d,.\s]+$/i.test(text) ||
+      /enter player id to download data/i.test(text) ||
+      /^(enter player id|player id|amount|search|replenish|confirm|cancel|min \d+)$/i.test(text) ||
       /do you really want to fund/i.test(text) ||
       /Agent withdrawals|Sub-agents|Agent agreement|1wincash|©\s*20\d{2}\s*1win|\bLogout\b|24\/7 support|Contact us if you have any questions/i.test(
         text
@@ -293,7 +295,21 @@ export async function readCapturedToast(page) {
         el.getAttribute('role') === 'status' ||
         /toast|notify|notification|snackbar/i.test(String(el.className));
 
-      if (!isTopRight && !isTopCenter && !isBottomRight && !isToastClass) continue;
+      let isFloating =
+        style.position === 'fixed' || style.position === 'sticky' || style.position === 'absolute';
+      if (!isFloating) {
+        let ancestor = el.parentElement;
+        while (ancestor && ancestor !== document.body) {
+          const pos = window.getComputedStyle(ancestor).position;
+          if (pos === 'fixed' || pos === 'sticky' || pos === 'absolute') {
+            isFloating = true;
+            break;
+          }
+          ancestor = ancestor.parentElement;
+        }
+      }
+
+      if (!isToastClass && !(isFloating && (isTopRight || isTopCenter || isBottomRight))) continue;
 
       const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
       if (!text || text.length > 220) continue;
@@ -302,6 +318,8 @@ export async function readCapturedToast(page) {
         /^ID \d+$/i.test(text) ||
         /^Home$/i.test(text) ||
         /^NPR\s*[\d,.\s]+$/i.test(text) ||
+        /enter player id to download data/i.test(text) ||
+        /^(enter player id|player id|amount|search|replenish|confirm|cancel|min \d+)$/i.test(text) ||
         /do you really want to fund/i.test(text) ||
         /Agent withdrawals|Sub-agents|Agent agreement|1wincash|©\s*20\d{2}\s*1win|\bLogout\b|24\/7 support|Contact us if you have any questions/i.test(
           text
@@ -645,7 +663,7 @@ export async function waitForAuthOrRefillReady(page, timeoutMs = 5000) {
  * @param {import('playwright-core').Page} page
  * @returns {Promise<boolean>}
  */
-async function isAuthenticatedShellVisible(page) {
+export async function isAuthenticatedShellVisible(page) {
   return page
     .evaluate(() => {
       const passVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(
@@ -820,6 +838,44 @@ export async function attemptCredentialLogin(page, loginId, password) {
 }
 
 /**
+ * Clears the current 1win session (cookies & storage), navigates to /login,
+ * and performs a fresh credential login.
+ * @param {import('playwright-core').Page} page
+ * @param {string} loginId
+ * @param {string} password
+ * @returns {Promise<{ ok: boolean; reason?: string }>}
+ */
+export async function forceCredentialRelogin(page, loginId, password) {
+  const cleanId = String(loginId || '').trim();
+  if (!cleanId || !password) {
+    return { ok: false, reason: '1win email/login ID and password are required.' };
+  }
+
+  try {
+    await page.context().clearCookies().catch(() => {});
+    await page
+      .evaluate(() => {
+        try {
+          window.localStorage.clear();
+          window.sessionStorage.clear();
+        } catch {
+          // Ignore storage access errors
+        }
+      })
+      .catch(() => {});
+    await gotoWithRetry(page, 'https://1win.win/login');
+    await waitForAuthOrRefillReady(page, 5000);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : 'Failed to navigate to 1win /login.',
+    };
+  }
+
+  return attemptCredentialLogin(page, cleanId, password);
+}
+
+/**
  * Runs a single refill check for a player ID and amount on the logged-in 1win refill page.
  * @param {import('playwright-core').Page} page
  * @param {string} playerId
@@ -831,14 +887,12 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
   let reauthenticated = Boolean(authOptions._reauthenticated);
   let lastAuthErrorReason = '';
 
-  const ensureLoggedIn = async () => {
-    if (!isLoginUrl(page.url())) return true;
+  const ensureLoggedIn = async (force = false) => {
+    if (!force && !isLoginUrl(page.url())) return true;
     if (authOptions.loginEmail && authOptions.loginPassword) {
-      const loginRes = await attemptCredentialLogin(
-        page,
-        authOptions.loginEmail,
-        authOptions.loginPassword
-      );
+      const loginRes = force
+        ? await forceCredentialRelogin(page, authOptions.loginEmail, authOptions.loginPassword)
+        : await attemptCredentialLogin(page, authOptions.loginEmail, authOptions.loginPassword);
       if (loginRes.ok) {
         reauthenticated = true;
         return true;
@@ -895,15 +949,19 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     await idInput.fill('');
     await idInput.fill(playerId);
 
+    const amountInput = page
+      .locator('input[placeholder^="min 150"], input[placeholder*="min" i], input[type="number"]')
+      .first();
+    const wasAmountVisible = await amountInput.isVisible().catch(() => false);
+
     await beginToastCapture(page);
     apiTracker.reset();
 
     const searchBtn = page.locator('button:has-text("Search")').first();
     await searchBtn.click();
 
-    const amountInput = page
-      .locator('input[placeholder^="min 150"], input[placeholder*="min" i], input[type="number"]')
-      .first();
+    // Give the Search request / UI state a brief moment to update so stale amountInput from a prior ID isn't mistaken as resolved
+    await page.waitForTimeout(wasAmountVisible ? 450 : 200);
 
     let searchResolved = false;
     const searchDeadline = Date.now() + 9000;
@@ -931,20 +989,31 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
       const authErr = apiTracker.getAuthError();
 
       if (authErr && !authOptions._retriedOnAuth) {
-        await gotoWithRetry(page, TARGET_URL).catch(() => {});
-        await page.waitForTimeout(1000);
-        if (isLoginUrl(page.url())) await ensureLoggedIn();
-        return checkSingleId(page, playerId, amount, {
-          ...authOptions,
-          _retriedOnAuth: true,
-          _reauthenticated: reauthenticated,
-        });
+        const ok = await ensureLoggedIn(true);
+        if (ok) {
+          return checkSingleId(page, playerId, amount, {
+            ...authOptions,
+            _retriedOnAuth: true,
+            _reauthenticated: reauthenticated,
+          });
+        }
+        return authFail(`1win returned HTTP ${authErr.status} (${authErr.message || 'Unauthorized'}).`);
       }
 
       const earlyMsg = searchToast || searchInline || searchApiMsg;
       if (earlyMsg) {
         const classified = classifyToastMessage(earlyMsg);
         if (classified.outcome === 'AUTH_REQUIRED') {
+          if (!authOptions._retriedOnAuth) {
+            const ok = await ensureLoggedIn(true);
+            if (ok) {
+              return checkSingleId(page, playerId, amount, {
+                ...authOptions,
+                _retriedOnAuth: true,
+                _reauthenticated: reauthenticated,
+              });
+            }
+          }
           return authFail(`1win returned "${classified.normalized}".`);
         }
         return {
@@ -1036,14 +1105,14 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
         const classified = classifyToastMessage(immediateMsg);
         if (classified.outcome === 'AUTH_REQUIRED') {
           if (!authOptions._retriedOnAuth) {
-            await gotoWithRetry(page, TARGET_URL).catch(() => {});
-            await page.waitForTimeout(1000);
-            if (isLoginUrl(page.url())) await ensureLoggedIn();
-            return checkSingleId(page, playerId, amount, {
-              ...authOptions,
-              _retriedOnAuth: true,
-              _reauthenticated: reauthenticated,
-            });
+            const ok = await ensureLoggedIn(true);
+            if (ok) {
+              return checkSingleId(page, playerId, amount, {
+                ...authOptions,
+                _retriedOnAuth: true,
+                _reauthenticated: reauthenticated,
+              });
+            }
           }
           return authFail(`1win returned "${classified.normalized}".`);
         }
@@ -1136,16 +1205,14 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     const classified = classifyToastMessage(detectedMessage);
     if (classified.outcome === 'AUTH_REQUIRED') {
       if (!authOptions._retriedOnAuth) {
-        await gotoWithRetry(page, TARGET_URL).catch(() => {});
-        await page.waitForTimeout(1200);
-        if (isLoginUrl(page.url())) {
-          await ensureLoggedIn();
+        const ok = await ensureLoggedIn(true);
+        if (ok) {
+          return checkSingleId(page, playerId, amount, {
+            ...authOptions,
+            _retriedOnAuth: true,
+            _reauthenticated: reauthenticated,
+          });
         }
-        return checkSingleId(page, playerId, amount, {
-          ...authOptions,
-          _retriedOnAuth: true,
-          _reauthenticated: reauthenticated,
-        });
       }
       return authFail(
         `1win returned "${classified.normalized}". Update 1win credentials or sync a fresh login session.`
