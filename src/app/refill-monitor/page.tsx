@@ -11,6 +11,7 @@ import {
   Cloud,
   Globe,
   KeyRound,
+  Lock,
   Pause,
   Play,
   RefreshCw,
@@ -911,6 +912,36 @@ export default function RefillMonitorPage() {
                     </Button>
                   </div>
                 )}
+
+                <div className="space-y-2 rounded-lg border border-dashed border-border bg-muted/20 p-2.5 opacity-80">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <Lock className="h-3.5 w-3.5 text-muted-foreground" />
+                      1win Login Credentials
+                    </span>
+                    <Badge variant="secondary" className="text-[10px]">
+                      Coming soon
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Save encrypted 1win email &amp; password directly in Postgres for Git Server runs.
+                  </p>
+                  <Input
+                    type="email"
+                    disabled
+                    placeholder="1win email or login ID"
+                    className="h-8 text-xs"
+                  />
+                  <Input
+                    type="password"
+                    disabled
+                    placeholder="1win password"
+                    className="h-8 text-xs"
+                  />
+                  <Button type="button" size="sm" variant="secondary" disabled className="w-full">
+                    Save Encrypted Credentials (Coming soon)
+                  </Button>
+                </div>
               </div>
 
               <div className="space-y-1.5 pt-2 border-t border-border">

@@ -36,13 +36,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Cache node_modules
+        id: cache-node-modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-refill-node-modules-${{ hashFiles('package-lock.json', 'package.json') }}
 
-      - name: Install Chromium for Playwright
+      - name: Install dependencies (once per lockfile change)
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Cache Playwright Chromium
+        id: cache-playwright
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json', 'package.json') }}
+
+      - name: Install Chromium for Playwright (once per lockfile change)
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
         run: npx playwright-core install chromium --with-deps
+
+      - name: Install Playwright OS dependencies (when Chromium cached)
+        if: steps.cache-playwright.outputs.cache-hit == 'true'
+        run: npx playwright-core install-deps chromium
 
       - name: Run 1win Refill Monitor
         env:
