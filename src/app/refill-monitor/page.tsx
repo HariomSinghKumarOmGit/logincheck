@@ -1156,22 +1156,6 @@ export default function RefillMonitorPage() {
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
-        {snapshot?.supported === false && (
-          <div className="rounded-xl border border-blue-500/40 bg-blue-500/10 px-4 py-3 text-sm text-blue-100 flex items-start gap-2.5">
-            <Cloud className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-blue-50">
-                Git Server Cron Mode (GitHub Actions + Postgres)
-              </div>
-              <p className="mt-0.5 text-blue-200/90">
-                Local Chrome GUI cannot run directly on Vercel serverless functions, so automated checks run on{' '}
-                <strong>GitHub Actions</strong> (<code className="font-mono text-xs">.github/workflows/refill-monitor.yml</code>) every 1 minute (continuous self-chained 14-minute loops with a 15-minute watchdog cron).
-                IDs, amounts, and logs saved here sync automatically with GitHub Actions via Postgres.
-              </p>
-            </div>
-          </div>
-        )}
-
         {apiError && (
           <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
