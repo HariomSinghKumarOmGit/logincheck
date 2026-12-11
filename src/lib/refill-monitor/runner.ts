@@ -124,7 +124,7 @@ export function getAutomationSupport(): { supported: boolean; reason: string | n
     return {
       supported: false,
       reason:
-        'Local Chrome GUI is unavailable on Vercel serverless hosting. Use Git Server Cron (GitHub Actions) below to run checks automatically in the cloud, or run `npm run dev` locally at http://localhost:3000/refill-monitor.',
+        'Local Chrome GUI is unavailable in cloud hosting. Use Cloud Worker Cron below to run checks automatically in the cloud, or run `npm run dev` locally at http://localhost:3000/refill-monitor.',
     };
   }
   return { supported: true, reason: null };
@@ -135,7 +135,7 @@ function getGitHubRepoSlug(): string | null {
   if (process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG) {
     return `${process.env.VERCEL_GIT_REPO_OWNER}/${process.env.VERCEL_GIT_REPO_SLUG}`;
   }
-  return 'HariomSinghKumarOmGit/logincheck';
+  return null;
 }
 
 function isGitHubDispatchConfigured(): boolean {
@@ -584,8 +584,7 @@ export async function triggerGitHubMonitorRun(options?: {
   if (!token || !repo) {
     return {
       triggered: false,
-      message:
-        'Set GITHUB_TOKEN (with actions:write permission) in Vercel environment variables to trigger GitHub Actions from this button, or run the workflow manually in GitHub Actions.',
+      message: 'Cloud worker trigger is not configured on the server.',
     };
   }
 
@@ -615,16 +614,15 @@ export async function triggerGitHubMonitorRun(options?: {
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
     return {
       triggered: false,
-      message: `GitHub Actions dispatch failed (HTTP ${res.status}): ${errText || res.statusText || 'Transient GitHub API error'}`,
+      message: `Cloud worker trigger failed (HTTP ${res.status}). Please try again shortly.`,
     };
   }
 
   return {
     triggered: true,
-    message: `Triggered GitHub Actions workflow on ${repo} (${branch}). First cycle results will appear in ~30-60s and continue every 1m.`,
+    message: 'Triggered. First cycle results will appear in ~30-60s and continue every 1m.',
   };
 }
 

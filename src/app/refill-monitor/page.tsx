@@ -596,7 +596,7 @@ export default function RefillMonitorPage() {
         applySnapshot(data);
         setFeedback({
           type: 'success',
-          text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring or Sync Session to Git Server.',
+          text: 'Chrome opened to 1win.win/home/refill. Log in there if needed, then click Start Monitoring or Sync Session to Cloud.',
         });
       }
     } catch (err) {
@@ -629,7 +629,7 @@ export default function RefillMonitorPage() {
         applySnapshot(data);
         setFeedback({
           type: 'success',
-          text: 'Encrypted 1win login session synced to Postgres! GitHub Actions cron will now use it automatically.',
+          text: 'Encrypted 1win login session synced! Cloud cron will now use it automatically.',
         });
       }
     } catch (err) {
@@ -671,7 +671,7 @@ export default function RefillMonitorPage() {
         setShowSessionImport(false);
         setFeedback({
           type: 'success',
-          text: '1win session encrypted & saved to cloud database for GitHub Actions cron.',
+          text: '1win session encrypted & saved to cloud database for automated cron.',
         });
       }
     } catch (err) {
@@ -795,8 +795,8 @@ export default function RefillMonitorPage() {
         setFeedback({
           type: data.dispatchResult.triggered ? 'success' : 'error',
           text: data.dispatchResult.triggered
-            ? `Credentials saved & triggered Git Server login: ${data.dispatchResult.message}`
-            : `Credentials saved in Postgres, but Git dispatch failed: ${data.dispatchResult.message}`,
+            ? 'Credentials saved & triggered. First cycle results will appear in ~30-60s and continue every 1m.'
+            : `Credentials saved, but cloud trigger failed: ${data.dispatchResult.message}`,
         });
       } else {
         setFeedback({
@@ -908,21 +908,21 @@ export default function RefillMonitorPage() {
       if (!res.ok || !data) {
         setFeedback({
           type: 'error',
-          text: data?.error ?? `Failed to update Git Cron status (HTTP ${res.status}).`,
+          text: data?.error ?? `Failed to update Cloud Cron status (HTTP ${res.status}).`,
         });
       } else {
         applySnapshot(data);
         setFeedback({
           type: 'success',
           text: nextEnabled
-            ? 'Git Server Cron enabled. Next scheduled GitHub Actions run will check all IDs.'
-            : 'Git Server Cron paused. Scheduled GitHub Actions runs will skip checks until re-enabled.',
+            ? 'Cloud Cron enabled. Next scheduled run will check all IDs.'
+            : 'Cloud Cron paused. Scheduled runs will skip checks until re-enabled.',
         });
       }
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update Git Cron status.',
+        text: err instanceof Error ? err.message : 'Failed to update Cloud Cron status.',
       });
     } finally {
       setBusy(false);
@@ -949,7 +949,7 @@ export default function RefillMonitorPage() {
           text:
             data?.dispatchResult?.message ??
             data?.error ??
-            `Unable to trigger GitHub Actions (HTTP ${res.status}).`,
+            `Unable to trigger cloud check (HTTP ${res.status}).`,
         });
       } else {
         setFeedback({
@@ -960,7 +960,7 @@ export default function RefillMonitorPage() {
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to trigger GitHub Actions.',
+        text: err instanceof Error ? err.message : 'Failed to trigger cloud check.',
       });
     } finally {
       setBusy(false);
@@ -1129,7 +1129,7 @@ export default function RefillMonitorPage() {
               variant={cloudEnabled ? 'default' : 'outline'}
               className={cloudEnabled ? 'bg-emerald-600 text-white border-transparent' : ''}
             >
-              {cloudEnabled ? 'Git Cron: Active' : 'Git Cron: Paused'}
+              {cloudEnabled ? 'Cloud Cron: Active' : 'Cloud Cron: Paused'}
             </Badge>
             {isSupported && (
               <>
@@ -1221,7 +1221,7 @@ export default function RefillMonitorPage() {
             <CardHeader>
               <CardTitle>Control Panel</CardTitle>
               <CardDescription>
-                Configure IDs &amp; amount for both local Chrome and GitHub Actions cron runs.
+                Configure IDs &amp; amount for both local Chrome and cloud cron runs.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -1270,18 +1270,20 @@ export default function RefillMonitorPage() {
                       className="w-full justify-start gap-2"
                     >
                       <Upload className="h-4 w-4" />
-                      Sync Login Session to Git Server
+                      Sync Login Session to Cloud
                     </Button>
                   )}
                 </div>
               )}
 
-              {/* Git Server (GitHub Actions) Controls */}
+              {/* Cloud Worker Cron Controls */}
               <div className={`space-y-2 ${isSupported ? 'pt-2 border-t border-border' : ''}`}>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Git Server (GitHub Actions)</span>
+                  <span>Cloud Worker Cron</span>
                   <span className="font-medium">
-                    {snapshot?.lastSource ? `Last: ${snapshot.lastSource}` : 'Ready'}
+                    {snapshot?.lastSource
+                      ? `Last: ${snapshot.lastSource === 'github-actions' ? 'cloud' : snapshot.lastSource}`
+                      : 'Ready'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -1314,7 +1316,7 @@ export default function RefillMonitorPage() {
                     className="gap-1.5"
                   >
                     <Cloud className="h-3.5 w-3.5" />
-                    Run on Git
+                    Run Now
                   </Button>
                 </div>
                 <Button
@@ -1635,7 +1637,7 @@ export default function RefillMonitorPage() {
               <CardContent>
                 {!snapshot?.logs || snapshot.logs.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-                    No checks run yet. Sync your 1win session and let GitHub Actions cron run, or run locally with{' '}
+                    No checks run yet. Sync your 1win session and let Cloud Cron run, or run locally with{' '}
                     <strong>Open Login Chrome Window</strong> + <strong>Start Local Monitoring</strong>.
                   </div>
                 ) : (
@@ -1657,7 +1659,7 @@ export default function RefillMonitorPage() {
                             </span>
                             {entry.source && (
                               <Badge variant="outline" className="text-[10px] uppercase">
-                                {entry.source}
+                                {entry.source === 'github-actions' ? 'cloud' : entry.source}
                               </Badge>
                             )}
                             {renderOutcomeBadge(entry.outcome)}
