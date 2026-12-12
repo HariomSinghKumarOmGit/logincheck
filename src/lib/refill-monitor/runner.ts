@@ -168,7 +168,7 @@ function loadSavedConfig(): MonitorConfig {
         ids: Array.isArray(raw.ids) ? raw.ids.map(String).filter(Boolean) : ['22187128', '2338464'],
         amount: typeof raw.amount === 'number' && raw.amount > 0 ? raw.amount : 1000,
         intervalSeconds:
-          typeof raw.intervalSeconds === 'number' && raw.intervalSeconds >= 10 ? raw.intervalSeconds : 60,
+          typeof raw.intervalSeconds === 'number' && raw.intervalSeconds >= 10 ? raw.intervalSeconds : 20,
       };
     }
   } catch {
@@ -177,7 +177,7 @@ function loadSavedConfig(): MonitorConfig {
   return {
     ids: ['22187128', '2338464'],
     amount: 1000,
-    intervalSeconds: 60,
+    intervalSeconds: 20,
   };
 }
 

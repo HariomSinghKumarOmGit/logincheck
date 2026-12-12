@@ -67,7 +67,7 @@ export function maskLoginId(raw: string): string {
 const DEFAULT_CONFIG: StoredRefillConfig = {
   ids: ['22187128', '2338464'],
   amount: 1000,
-  intervalSeconds: 60,
+  intervalSeconds: 20,
 };
 
 export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null> {

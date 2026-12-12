@@ -191,7 +191,7 @@ export async function ensureSchema(): Promise<void> {
           id integer primary key default 1 check (id = 1),
           ids jsonb not null default '["22187128", "2338464"]'::jsonb,
           amount integer not null default 1000,
-          interval_seconds integer not null default 60,
+          interval_seconds integer not null default 20,
           cloud_enabled boolean not null default true,
           cycle_count integer not null default 0,
           alert_count integer not null default 0,
@@ -211,6 +211,21 @@ export async function ensureSchema(): Promise<void> {
         alter table public.refill_monitor_state add column if not exists encrypted_login_credentials text;
         alter table public.refill_monitor_state add column if not exists login_hint text;
         alter table public.refill_monitor_state add column if not exists credentials_updated_at timestamptz;
+        alter table public.refill_monitor_state alter column interval_seconds set default 20;
+
+        do $$
+        begin
+          if not exists (
+            select 1 from public.schema_migrations where name = 'refill_default_interval_20'
+          ) then
+            update public.refill_monitor_state
+            set interval_seconds = 20,
+                updated_at = now()
+            where id = 1 and interval_seconds = 60;
+
+            insert into public.schema_migrations (name) values ('refill_default_interval_20');
+          end if;
+        end $$;
 
         insert into public.refill_monitor_state (id)
         values (1)

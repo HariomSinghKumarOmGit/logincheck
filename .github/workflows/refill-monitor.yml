@@ -3,7 +3,7 @@ name: 1win Refill Monitor Cron
 on:
   schedule:
     # Watchdog fallback every 15 minutes in case a continuous self-chained run stops;
-    # each run loops every interval_seconds (default 60s = 1 min, as low as 10s) for ~14 min and self-chains.
+    # each run loops every interval_seconds (default 20s, as low as 10s) for ~14 min and self-chains.
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:

@@ -26,6 +26,7 @@ import {
   Volume2,
   VolumeX,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -101,7 +102,27 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
   }
 }
 
-function playAlertChime(
+interface ActiveAlarm {
+  alertId: string;
+  playerId: string;
+  amount: number;
+  message: string;
+  startedAt: number;
+  expiresAt: number;
+  isTest?: boolean;
+}
+
+const ALARM_DURATION_MS = 10 * 60 * 1000; // 10 minutes
+const HOOTER_INTERVAL_MS = 1400;
+
+function formatCountdown(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function playHooterPulse(
   audioCtxRef: React.MutableRefObject<AudioContext | null>,
   allowCreate = false
 ) {
@@ -117,27 +138,45 @@ function playAlertChime(
     }
     const ctx = audioCtxRef.current;
     if (ctx.state === 'suspended') {
-      if (!allowCreate) return;
       void ctx.resume();
     }
 
-    const notes = [880, 1174.66, 1318.51, 1760];
-    notes.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
+    const blasts = [
+      { startOffset: 0, duration: 0.45, f1: 620, f2: 780 },
+      { startOffset: 0.55, duration: 0.55, f1: 780, f2: 520 },
+    ];
+
+    blasts.forEach(({ startOffset, duration, f1, f2 }) => {
+      const start = ctx.currentTime + startOffset;
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, ctx.currentTime + idx * 0.14);
 
-      gain.gain.setValueAtTime(0.001, ctx.currentTime + idx * 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.35, ctx.currentTime + idx * 0.14 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.14 + 0.28);
+      oscA.type = 'sawtooth';
+      oscB.type = 'square';
+      oscA.frequency.setValueAtTime(f1, start);
+      oscA.frequency.linearRampToValueAtTime(f2, start + duration);
+      oscB.frequency.setValueAtTime(f1 * 0.5, start);
+      oscB.frequency.linearRampToValueAtTime(f2 * 0.5, start + duration);
 
-      osc.connect(gain);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.28, start + 0.03);
+      gain.gain.setValueAtTime(0.28, start + duration - 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+
+      oscA.connect(gain);
+      oscB.connect(gain);
       gain.connect(ctx.destination);
 
-      osc.start(ctx.currentTime + idx * 0.14);
-      osc.stop(ctx.currentTime + idx * 0.14 + 0.3);
+      oscA.start(start);
+      oscB.start(start);
+      oscA.stop(start + duration + 0.02);
+      oscB.stop(start + duration + 0.02);
     });
+
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate([300, 120, 300]);
+    }
   } catch {
     // Ignore audio errors if blocked by browser autoplay policy
   }
@@ -185,7 +224,7 @@ export default function RefillMonitorPage() {
   const [snapshot, setSnapshot] = React.useState<MonitorSnapshot | null>(null);
   const [idsText, setIdsText] = React.useState('22187128\n2338464');
   const [amountInput, setAmountInput] = React.useState('1000');
-  const [intervalInput, setIntervalInput] = React.useState('60');
+  const [intervalInput, setIntervalInput] = React.useState('20');
   const [sessionTokenInput, setSessionTokenInput] = React.useState('');
   const [showSessionImport, setShowSessionImport] = React.useState(false);
   const [loginIdInput, setLoginIdInput] = React.useState('');
@@ -199,6 +238,8 @@ export default function RefillMonitorPage() {
   const [pushBusy, setPushBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [apiError, setApiError] = React.useState<string | null>(null);
+  const [activeAlarm, setActiveAlarm] = React.useState<ActiveAlarm | null>(null);
+  const [alarmRemainingSec, setAlarmRemainingSec] = React.useState(0);
 
   const audioCtxRef = React.useRef<AudioContext | null>(null);
   const lastHandledAlertIdRef = React.useRef<string | null>(null);
@@ -260,6 +301,80 @@ export default function RefillMonitorPage() {
       // Ignore
     }
   }, []);
+
+  const startHooterAlarm = React.useCallback(
+    (alert: AlertEvent, isTest = false) => {
+      const now = Date.now();
+      setActiveAlarm({
+        alertId: alert.alertId,
+        playerId: alert.playerId,
+        amount: alert.amount,
+        message: alert.message,
+        startedAt: now,
+        expiresAt: now + ALARM_DURATION_MS,
+        isTest,
+      });
+      setAlarmRemainingSec(Math.ceil(ALARM_DURATION_MS / 1000));
+    },
+    []
+  );
+
+  const dismissHooterAlarm = React.useCallback(() => {
+    setActiveAlarm(null);
+    setAlarmRemainingSec(0);
+  }, []);
+
+  React.useEffect(() => {
+    const handleFirstInteraction = () => {
+      unlockAudio();
+    };
+    window.addEventListener('pointerdown', handleFirstInteraction, { passive: true });
+    window.addEventListener('keydown', handleFirstInteraction, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstInteraction);
+      window.removeEventListener('keydown', handleFirstInteraction);
+    };
+  }, [unlockAudio]);
+
+  React.useEffect(() => {
+    if (!activeAlarm) {
+      document.title = '1win Refill Monitor';
+      return;
+    }
+
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((activeAlarm.expiresAt - Date.now()) / 1000));
+      setAlarmRemainingSec(remaining);
+      document.title = `🚨 ALERT (${formatCountdown(remaining)}) — 1win Refill Monitor`;
+      if (remaining <= 0) {
+        setActiveAlarm(null);
+      }
+    };
+
+    updateRemaining();
+
+    if (soundEnabled) {
+      playHooterPulse(audioCtxRef, true);
+    }
+
+    const hooterTimer = setInterval(() => {
+      if (Date.now() >= activeAlarm.expiresAt) {
+        setActiveAlarm(null);
+        return;
+      }
+      if (soundEnabledRef.current) {
+        playHooterPulse(audioCtxRef, true);
+      }
+    }, HOOTER_INTERVAL_MS);
+
+    const countdownTimer = setInterval(updateRemaining, 1000);
+
+    return () => {
+      clearInterval(hooterTimer);
+      clearInterval(countdownTimer);
+      document.title = '1win Refill Monitor';
+    };
+  }, [activeAlarm, soundEnabled]);
 
   const applySnapshot = React.useCallback((data: MonitorSnapshot) => {
     consecutiveErrorsRef.current = 0;
@@ -354,9 +469,7 @@ export default function RefillMonitorPage() {
         lastHandledAlertIdRef.current = data.latestAlert.alertId;
 
         if (!isFirstLoad) {
-          if (soundEnabledRef.current) {
-            playAlertChime(audioCtxRef);
-          }
+          startHooterAlarm(data.latestAlert);
           if (!pushStatusRef.current?.isSubscribed) {
             const lowerMsg = data.latestAlert.message.toLowerCase();
             const isLowCash =
@@ -378,7 +491,7 @@ export default function RefillMonitorPage() {
     } finally {
       inFlightRef.current = false;
     }
-  }, [applySnapshot, fetchSnapshotOnce]);
+  }, [applySnapshot, fetchSnapshotOnce, startHooterAlarm]);
 
   React.useEffect(() => {
     queueMicrotask(() => {
@@ -438,8 +551,17 @@ export default function RefillMonitorPage() {
 
     const handleSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PUSH_RECEIVED') {
-        if (soundEnabledRef.current) {
-          playAlertChime(audioCtxRef);
+        const payload = event.data?.payload as { title?: string; body?: string; type?: string } | undefined;
+        if (payload?.type && payload.type !== 'TEST') {
+          startHooterAlarm({
+            alertId: `push-${Date.now()}`,
+            playerId: snapshotRef.current?.currentPlayerId ?? 'Detected',
+            amount: snapshotRef.current?.config.amount ?? 1000,
+            message: payload.body ?? payload.title ?? 'Refill alert detected',
+            timestamp: new Date().toISOString(),
+          });
+        } else if (soundEnabledRef.current) {
+          playHooterPulse(audioCtxRef, true);
         }
         void fetchSnapshot();
       }
@@ -464,7 +586,7 @@ export default function RefillMonitorPage() {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
     };
-  }, [fetchSnapshot, refreshPushState]);
+  }, [fetchSnapshot, refreshPushState, startHooterAlarm]);
 
   const handleRequestNotifications = async () => {
     unlockAudio();
@@ -511,9 +633,16 @@ export default function RefillMonitorPage() {
 
   const handleTestAlert = async () => {
     unlockAudio();
-    if (soundEnabled) {
-      playAlertChime(audioCtxRef, true);
-    }
+    startHooterAlarm(
+      {
+        alertId: `test-${Date.now()}`,
+        playerId: parseIdsInput(idsText)[0] ?? '22187128',
+        amount: Number(amountInput) || 1000,
+        message: 'Test hooter alarm — runs up to 10 minutes until you click Dismiss.',
+        timestamp: new Date().toISOString(),
+      },
+      true
+    );
 
     setPushBusy(true);
     try {
@@ -856,7 +985,7 @@ export default function RefillMonitorPage() {
     try {
       const ids = parseIdsInput(idsText);
       const amount = Number(amountInput) || 1000;
-      const intervalSeconds = Math.max(10, Number(intervalInput) || 60);
+      const intervalSeconds = Math.max(10, Number(intervalInput) || 20);
       const res = await fetch('/api/refill-monitor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -982,7 +1111,7 @@ export default function RefillMonitorPage() {
 
       const ids = parseIdsInput(idsText);
       const amount = Number(amountInput) || 1000;
-      const intervalSeconds = Math.max(10, Number(intervalInput) || 60);
+      const intervalSeconds = Math.max(10, Number(intervalInput) || 20);
 
       const res = await fetch('/api/refill-monitor', {
         method: 'POST',
@@ -1087,6 +1216,94 @@ export default function RefillMonitorPage() {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
+      {activeAlarm && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="refill-alarm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border-2 border-red-500 bg-card p-6 shadow-2xl shadow-red-500/30">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-red-600 text-white animate-pulse">
+                  <AlertTriangle className="h-6 w-6" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 id="refill-alarm-title" className="text-lg font-bold text-red-500">
+                      {activeAlarm.isTest ? 'Test Hooter Alarm' : 'Refill Result Detected!'}
+                    </h2>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Auto-stops in <span className="font-mono font-semibold text-foreground">{formatCountdown(alarmRemainingSec)}</span> (10m max)
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={dismissHooterAlarm}
+                aria-label="Dismiss alarm"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <div className="mt-4 space-y-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">Player ID</span>
+                <span className="font-mono font-bold text-foreground">{activeAlarm.playerId}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">Amount</span>
+                <span className="font-semibold text-foreground">{activeAlarm.amount} NPR</span>
+              </div>
+              <div className="pt-1 border-t border-red-500/20">
+                <div className="text-xs text-muted-foreground">Detected Message</div>
+                <div className="mt-0.5 font-medium text-foreground break-words">
+                  {activeAlarm.message}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5 flex flex-col sm:flex-row gap-2.5">
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={dismissHooterAlarm}
+                className="flex-1 gap-2 font-semibold"
+              >
+                <Square className="h-4 w-4" />
+                Dismiss Alarm
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  unlockAudio();
+                  setSoundEnabled((v) => !v);
+                }}
+                className="gap-2"
+              >
+                {soundEnabled ? (
+                  <>
+                    <VolumeX className="h-4 w-4" />
+                    Mute Hooter
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-4 w-4 text-emerald-500" />
+                    Unmute Hooter
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
       <header className="border-b border-border bg-card">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 gap-3">
           <div className="flex items-center gap-3">
@@ -1146,7 +1363,7 @@ export default function RefillMonitorPage() {
                   {isRunning
                     ? snapshot?.checkingNow
                       ? 'Checking...'
-                      : `Running (${(snapshot?.config.intervalSeconds ?? 60) === 60 ? '1m' : `${snapshot?.config.intervalSeconds ?? 60}s`} loop)`
+                      : `Running (${(snapshot?.config.intervalSeconds ?? 20) === 60 ? '1m' : `${snapshot?.config.intervalSeconds ?? 20}s`} loop)`
                     : 'Stopped'}
                 </Badge>
               </>
@@ -1572,7 +1789,7 @@ export default function RefillMonitorPage() {
                   onClick={() => void handleTestAlert()}
                   className="w-full text-xs"
                 >
-                  {pushBusy ? 'Testing Push...' : 'Test Background Push + Sound'}
+                  {pushBusy ? 'Testing Push...' : 'Test 10m Hooter + Push'}
                 </Button>
               </div>
             </CardContent>

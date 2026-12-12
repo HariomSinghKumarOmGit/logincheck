@@ -383,7 +383,7 @@ function resolveMonitorConfig(dbRow, localFileConfig) {
       ? Math.round(envInterval)
       : typeof dbRow?.interval_seconds === 'number' && dbRow.interval_seconds >= 10
         ? dbRow.interval_seconds
-        : 60;
+        : 20;
 
   return { ids, amount, intervalSeconds };
 }
