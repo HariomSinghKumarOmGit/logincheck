@@ -35,9 +35,13 @@ self.addEventListener('push', (event) => {
     tag: payload.tag,
     renotify: true,
     silent: false,
-    vibrate: [200, 100, 200],
+    vibrate: [400, 150, 400, 150, 400],
     requireInteraction:
       payload.type === 'ACTIVE' || payload.type === 'BLOCKED' || payload.type === 'TEST',
+    actions: [
+      { action: 'open', title: 'Open & Sound Hooter' },
+      { action: 'dismiss', title: 'Dismiss' },
+    ],
     timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
     data: {
       url: payload.url || '/dashboard',
@@ -60,6 +64,9 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  if (event.action === 'dismiss') {
+    return;
+  }
   const rawTarget = event.notification.data?.url || '/dashboard';
   const targetUrl = new URL(rawTarget, self.location.origin);
 

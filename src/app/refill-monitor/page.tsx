@@ -115,6 +115,65 @@ interface ActiveAlarm {
 const ALARM_DURATION_MS = 10 * 60 * 1000; // 10 minutes
 const HOOTER_INTERVAL_MS = 1400;
 
+function createHooterWavBlobUrl(): string | null {
+  if (typeof window === 'undefined' || typeof Blob === 'undefined') return null;
+  const sampleRate = 22050;
+  const durationSec = 1.4;
+  const totalSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalSamples * 2, true);
+
+  let phase = 0;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const t = i / sampleRate;
+    let freq = 0;
+    let env = 0;
+    if (t < 0.45) {
+      const p = t / 0.45;
+      freq = 620 + (780 - 620) * p;
+      env = Math.min(1, t / 0.025) * Math.min(1, (0.45 - t) / 0.04);
+    } else if (t >= 0.55 && t < 1.1) {
+      const lt = t - 0.55;
+      const p = lt / 0.55;
+      freq = 780 + (520 - 780) * p;
+      env = Math.min(1, lt / 0.025) * Math.min(1, (0.55 - lt) / 0.04);
+    }
+
+    let sample = 0;
+    if (freq > 0 && env > 0) {
+      phase += (2 * Math.PI * freq) / sampleRate;
+      const sq = Math.sin(phase) >= 0 ? 0.55 : -0.55;
+      const sub = Math.sin(phase * 0.5) * 0.35;
+      sample = (sq + sub) * 0.55 * env;
+    }
+
+    const int16 = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
+    view.setInt16(44 + i * 2, int16, true);
+  }
+
+  return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+}
+
 function formatCountdown(totalSeconds: number): string {
   const clamped = Math.max(0, Math.floor(totalSeconds));
   const mins = Math.floor(clamped / 60);
@@ -250,6 +309,8 @@ export default function RefillMonitorPage() {
   const pushStatusRef = React.useRef<PushStatusResult | null>(null);
   const soundEnabledRef = React.useRef(true);
   const loginInputRef = React.useRef<HTMLInputElement | null>(null);
+  const hooterAudioRef = React.useRef<HTMLAudioElement | null>(null);
+  const hooterBlobUrlRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     snapshotRef.current = snapshot;
@@ -290,12 +351,22 @@ export default function RefillMonitorPage() {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioCtx();
+      if (AudioCtx) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new AudioCtx();
+        }
+        if (audioCtxRef.current.state === 'suspended') {
+          void audioCtxRef.current.resume();
+        }
       }
-      if (audioCtxRef.current.state === 'suspended') {
-        void audioCtxRef.current.resume();
+      if (!hooterBlobUrlRef.current) {
+        hooterBlobUrlRef.current = createHooterWavBlobUrl();
+      }
+      if (!hooterAudioRef.current && hooterBlobUrlRef.current) {
+        const audio = new Audio(hooterBlobUrlRef.current);
+        audio.loop = true;
+        audio.preload = 'auto';
+        hooterAudioRef.current = audio;
       }
     } catch {
       // Ignore
@@ -337,8 +408,19 @@ export default function RefillMonitorPage() {
   }, [unlockAudio]);
 
   React.useEffect(() => {
+    const stopLoopingAudio = () => {
+      if (hooterAudioRef.current) {
+        hooterAudioRef.current.pause();
+        hooterAudioRef.current.currentTime = 0;
+      }
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = 'none';
+      }
+    };
+
     if (!activeAlarm) {
       document.title = '1win Refill Monitor';
+      stopLoopingAudio();
       return;
     }
 
@@ -353,28 +435,76 @@ export default function RefillMonitorPage() {
 
     updateRemaining();
 
-    if (soundEnabled) {
-      playHooterPulse(audioCtxRef, true);
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: activeAlarm.isTest
+            ? 'Test Hooter Alarm — Refill Monitor'
+            : `Refill Alert — ID ${activeAlarm.playerId}`,
+          artist: '1win Refill Monitor',
+          album: `${activeAlarm.amount} NPR — ${activeAlarm.message}`,
+          artwork: [{ src: '/icon-192x192.png', sizes: '192x192', type: 'image/png' }],
+        });
+        navigator.mediaSession.setActionHandler('stop', dismissHooterAlarm);
+        navigator.mediaSession.setActionHandler('pause', dismissHooterAlarm);
+      } catch {
+        // Ignore MediaSession errors on unsupported browsers
+      }
     }
 
-    const hooterTimer = setInterval(() => {
-      if (Date.now() >= activeAlarm.expiresAt) {
-        setActiveAlarm(null);
-        return;
-      }
-      if (soundEnabledRef.current) {
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+
+    if (soundEnabled) {
+      unlockAudio();
+      const audio = hooterAudioRef.current;
+      if (audio) {
+        audio.loop = true;
+        audio.volume = 1;
+        void audio.play().then(
+          () => {
+            if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+              navigator.mediaSession.playbackState = 'playing';
+            }
+          },
+          () => {
+            // Fallback to Web Audio pulse if HTMLAudio autoplay is blocked
+            playHooterPulse(audioCtxRef, true);
+            fallbackTimer = setInterval(() => {
+              if (Date.now() >= activeAlarm.expiresAt) {
+                setActiveAlarm(null);
+                return;
+              }
+              if (soundEnabledRef.current) {
+                playHooterPulse(audioCtxRef, true);
+              }
+            }, HOOTER_INTERVAL_MS);
+          }
+        );
+      } else {
         playHooterPulse(audioCtxRef, true);
+        fallbackTimer = setInterval(() => {
+          if (Date.now() >= activeAlarm.expiresAt) {
+            setActiveAlarm(null);
+            return;
+          }
+          if (soundEnabledRef.current) {
+            playHooterPulse(audioCtxRef, true);
+          }
+        }, HOOTER_INTERVAL_MS);
       }
-    }, HOOTER_INTERVAL_MS);
+    } else {
+      stopLoopingAudio();
+    }
 
     const countdownTimer = setInterval(updateRemaining, 1000);
 
     return () => {
-      clearInterval(hooterTimer);
+      if (fallbackTimer) clearInterval(fallbackTimer);
       clearInterval(countdownTimer);
+      stopLoopingAudio();
       document.title = '1win Refill Monitor';
     };
-  }, [activeAlarm, soundEnabled]);
+  }, [activeAlarm, soundEnabled, dismissHooterAlarm, unlockAudio]);
 
   const applySnapshot = React.useCallback((data: MonitorSnapshot) => {
     consecutiveErrorsRef.current = 0;
@@ -516,7 +646,7 @@ export default function RefillMonitorPage() {
           : baseDelay;
 
       pollTimer = setTimeout(async () => {
-        if (!cancelled && document.visibilityState !== 'hidden') {
+        if (!cancelled && (document.visibilityState !== 'hidden' || isActiveLocal || snap?.cloudEnabled)) {
           await fetchSnapshot();
         }
         scheduleNext();
