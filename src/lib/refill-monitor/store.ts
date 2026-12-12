@@ -34,6 +34,7 @@ export interface CloudRefillSnapshot {
   cloudEnabled: boolean;
   hasCloudSession: boolean;
   sessionUpdatedAt: string | null;
+  lastLoginAt: string | null;
   hasCloudCredentials: boolean;
   loginHint: string | null;
   credentialsUpdatedAt: string | null;
@@ -89,6 +90,7 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
         latest_alert: StoredRefillAlert | null;
         encrypted_storage_state: string | null;
         session_updated_at: string | null;
+        last_login_at?: string | null;
         encrypted_login_credentials: string | null;
         login_hint: string | null;
         credentials_updated_at: string | null;
@@ -120,6 +122,7 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
       cloudEnabled: row?.cloud_enabled ?? true,
       hasCloudSession: Boolean(row?.encrypted_storage_state),
       sessionUpdatedAt: row?.session_updated_at ? new Date(row.session_updated_at).toISOString() : null,
+      lastLoginAt: row?.last_login_at ? new Date(row.last_login_at).toISOString() : null,
       hasCloudCredentials: Boolean(row?.encrypted_login_credentials),
       loginHint: row?.login_hint ?? null,
       credentialsUpdatedAt: row?.credentials_updated_at
@@ -195,7 +198,10 @@ export async function saveCloudRefillConfig(input: {
   );
 }
 
-export async function saveCloudRefillSession(rawSessionInput: string): Promise<void> {
+export async function saveCloudRefillSession(
+  rawSessionInput: string,
+  options?: { markFreshLogin?: boolean }
+): Promise<void> {
   if (!isDatabaseConfigured()) {
     throw new Error('Database is not configured (set POSTGRES_URL or DATABASE_URL).');
   }
@@ -218,6 +224,23 @@ export async function saveCloudRefillSession(rawSessionInput: string): Promise<v
   }
 
   const encrypted = encryptText(JSON.stringify(parsed));
+  if (options?.markFreshLogin) {
+    await dbQuery(`alter table public.refill_monitor_state add column if not exists last_login_at timestamptz`).catch(
+      () => {}
+    );
+    await dbQuery(
+      `update public.refill_monitor_state
+       set encrypted_storage_state = $1,
+           session_updated_at = now(),
+           last_login_at = now(),
+           last_error = null,
+           updated_at = now()
+       where id = 1`,
+      [encrypted]
+    );
+    return;
+  }
+
   await dbQuery(
     `update public.refill_monitor_state
      set encrypted_storage_state = $1,

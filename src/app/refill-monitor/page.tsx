@@ -69,6 +69,9 @@ interface MonitorSnapshot {
   cloudEnabled?: boolean;
   hasCloudSession?: boolean;
   sessionUpdatedAt?: string | null;
+  lastLoginAt?: string | null;
+  nextReloginAt?: string | null;
+  autoReloginIntervalMinutes?: number;
   hasCloudCredentials?: boolean;
   loginHint?: string | null;
   credentialsUpdatedAt?: string | null;
@@ -1709,14 +1712,34 @@ export default function RefillMonitorPage() {
                         hasCloudCredentials ? 'bg-emerald-600 text-white border-transparent' : ''
                       }`}
                     >
-                      {hasCloudCredentials ? 'Saved' : 'Not Saved'}
+                      {hasCloudCredentials ? 'Saved · Auto-Login 40m' : 'Not Saved'}
                     </Badge>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
                     {hasCloudCredentials && snapshot?.loginHint
-                      ? `Encrypted credentials saved for ${snapshot.loginHint}. Auto-relogins if 1win session expires.`
-                      : 'Save encrypted 1win email & password in Postgres so you can log in right here and auto-relogin if session expires.'}
+                      ? `Encrypted credentials saved for ${snapshot.loginHint}. Automatically re-logins every ${snapshot.autoReloginIntervalMinutes ?? 40} minutes to keep your session active.`
+                      : 'Log in once with your 1win email/ID & password — credentials are saved encrypted and auto-relogin every 40 minutes to stay in session.'}
                   </p>
+                  {hasCloudCredentials && (snapshot?.lastLoginAt || snapshot?.nextReloginAt) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                      <span>
+                        Last login:{' '}
+                        <strong className="text-foreground">
+                          {snapshot.lastLoginAt
+                            ? new Date(snapshot.lastLoginAt).toLocaleTimeString()
+                            : '—'}
+                        </strong>
+                      </span>
+                      <span>
+                        Next auto-login:{' '}
+                        <strong className="text-emerald-400">
+                          {snapshot.nextReloginAt
+                            ? new Date(snapshot.nextReloginAt).toLocaleTimeString()
+                            : 'Every 40m'}
+                        </strong>
+                      </span>
+                    </div>
+                  )}
                   <Input
                     ref={loginInputRef}
                     type="text"

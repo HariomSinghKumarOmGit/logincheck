@@ -528,6 +528,9 @@ async function main() {
         : dbRow?.session_updated_at
           ? new Date(dbRow.session_updated_at).getTime()
           : 0;
+      if (authenticated && lastFreshLoginAtMs === 0) {
+        lastFreshLoginAtMs = Date.now();
+      }
 
       if (!authenticated && loginEmail && loginPassword) {
         console.log('[RefillMonitor CI] Session missing or expired; logging in with saved 1win credentials...');

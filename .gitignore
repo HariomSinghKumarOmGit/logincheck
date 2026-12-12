@@ -43,4 +43,6 @@ next-env.d.ts
 # local refill monitor browser profile & state
 .chrome-refill-profile/
 .refill-monitor-state.json
+.refill-monitor-auth.json
+.refill-monitor-key
 .refill-monitor-push.json

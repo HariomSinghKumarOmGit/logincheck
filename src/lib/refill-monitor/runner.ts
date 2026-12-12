@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,6 +60,9 @@ export interface MonitorSnapshot {
   cloudEnabled: boolean;
   hasCloudSession: boolean;
   sessionUpdatedAt: string | null;
+  lastLoginAt: string | null;
+  nextReloginAt: string | null;
+  autoReloginIntervalMinutes: number;
   hasCloudCredentials: boolean;
   loginHint: string | null;
   credentialsUpdatedAt: string | null;
@@ -88,6 +92,8 @@ interface InternalState {
   lastCycleAt: string | null;
   nextCycleAt: string | null;
   timer: ReturnType<typeof setTimeout> | null;
+  reloginTimer: ReturnType<typeof setTimeout> | null;
+  reloginInFlight: boolean;
   config: MonitorConfig;
   latestAlert: AlertEvent | null;
   alertCount: number;
@@ -181,6 +187,149 @@ function loadSavedConfig(): MonitorConfig {
   };
 }
 
+function getLocalAuthFile(): string {
+  const base = isServerlessRuntime() ? os.tmpdir() : process.cwd();
+  return path.join(/*turbopackIgnore: true*/ base, '.refill-monitor-auth.json');
+}
+
+function getLocalKeyFile(): string {
+  const base = isServerlessRuntime() ? os.tmpdir() : process.cwd();
+  return path.join(/*turbopackIgnore: true*/ base, '.refill-monitor-key');
+}
+
+function getLocalAuthKey(): Buffer {
+  const raw = process.env.CREDENTIALS_ENCRYPTION_KEY;
+  if (raw) {
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      return Buffer.from(raw, 'hex');
+    }
+    const base64Buf = Buffer.from(raw, 'base64');
+    if (base64Buf.length === 32) {
+      return base64Buf;
+    }
+  }
+
+  const keyFile = getLocalKeyFile();
+  try {
+    if (fs.existsSync(/*turbopackIgnore: true*/ keyFile)) {
+      const hex = fs.readFileSync(/*turbopackIgnore: true*/ keyFile, 'utf-8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // Regenerate key if unreadable
+  }
+
+  const key = crypto.randomBytes(32);
+  try {
+    fs.writeFileSync(/*turbopackIgnore: true*/ keyFile, key.toString('hex'), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+  } catch {
+    // Non-fatal
+  }
+  return key;
+}
+
+function encryptLocalAuth(payload: string): string {
+  const key = getLocalAuthKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+function decryptLocalAuth(payload: string): string | null {
+  try {
+    const parts = payload.split(':');
+    if (parts.length !== 4 || parts[0] !== 'v1') return null;
+    const [, ivB64, tagB64, dataB64] = parts;
+    const key = getLocalAuthKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, 'base64')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+interface PersistedLocalAuth {
+  credentialsEncrypted?: string;
+  lastFreshLoginAtMs?: number;
+}
+
+function loadLocalAuthState(): {
+  credentials: { loginId: string; password: string } | null;
+  lastFreshLoginAtMs: number;
+} {
+  try {
+    const file = getLocalAuthFile();
+    if (!fs.existsSync(/*turbopackIgnore: true*/ file)) {
+      return { credentials: null, lastFreshLoginAtMs: 0 };
+    }
+    const raw = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ file, 'utf-8')) as PersistedLocalAuth;
+    let credentials: { loginId: string; password: string } | null = null;
+    if (typeof raw.credentialsEncrypted === 'string' && raw.credentialsEncrypted) {
+      const decrypted = decryptLocalAuth(raw.credentialsEncrypted);
+      if (decrypted) {
+        const parsed = JSON.parse(decrypted) as { loginId?: unknown; password?: unknown };
+        if (
+          typeof parsed.loginId === 'string' &&
+          parsed.loginId.trim() &&
+          typeof parsed.password === 'string' &&
+          parsed.password
+        ) {
+          credentials = { loginId: parsed.loginId.trim(), password: parsed.password };
+        }
+      }
+    }
+    const lastFreshLoginAtMs =
+      typeof raw.lastFreshLoginAtMs === 'number' && Number.isFinite(raw.lastFreshLoginAtMs)
+        ? raw.lastFreshLoginAtMs
+        : 0;
+    return { credentials, lastFreshLoginAtMs };
+  } catch {
+    return { credentials: null, lastFreshLoginAtMs: 0 };
+  }
+}
+
+function saveLocalAuthState(update: {
+  credentials?: { loginId: string; password: string } | null;
+  lastFreshLoginAtMs?: number;
+}): void {
+  if (isServerlessRuntime()) return;
+  try {
+    const file = getLocalAuthFile();
+    let existing: PersistedLocalAuth = {};
+    if (fs.existsSync(/*turbopackIgnore: true*/ file)) {
+      existing = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ file, 'utf-8')) as PersistedLocalAuth;
+    }
+    if (update.credentials !== undefined) {
+      if (update.credentials === null) {
+        delete existing.credentialsEncrypted;
+      } else {
+        existing.credentialsEncrypted = encryptLocalAuth(JSON.stringify(update.credentials));
+      }
+    }
+    if (update.lastFreshLoginAtMs !== undefined) {
+      existing.lastFreshLoginAtMs = update.lastFreshLoginAtMs;
+    }
+    fs.writeFileSync(/*turbopackIgnore: true*/ file, JSON.stringify(existing, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+  } catch {
+    // Non-fatal persistence error
+  }
+}
+
 function saveLocalConfig(config: MonitorConfig): void {
   try {
     fs.writeFileSync(/*turbopackIgnore: true*/ getStateFile(), JSON.stringify(config, null, 2), 'utf-8');
@@ -195,6 +344,7 @@ const globalForMonitor = globalThis as unknown as {
 
 function getState(): InternalState {
   if (!globalForMonitor.__refillMonitorState) {
+    const localAuth = loadLocalAuthState();
     globalForMonitor.__refillMonitorState = {
       context: null,
       page: null,
@@ -205,13 +355,15 @@ function getState(): InternalState {
       lastCycleAt: null,
       nextCycleAt: null,
       timer: null,
+      reloginTimer: null,
+      reloginInFlight: false,
       config: loadSavedConfig(),
       latestAlert: null,
       alertCount: 0,
       logs: [],
       lastError: null,
-      localCredentials: null,
-      lastFreshLoginAtMs: 0,
+      localCredentials: localAuth.credentials,
+      lastFreshLoginAtMs: localAuth.lastFreshLoginAtMs,
     };
   }
   return globalForMonitor.__refillMonitorState;
@@ -237,6 +389,11 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
 
   // In serverless/cloud mode (e.g. Vercel), serve persisted Postgres state from GitHub Actions runs
   if (!support.supported) {
+    const cloudLastLoginAt = cloud?.lastLoginAt ?? cloud?.sessionUpdatedAt ?? null;
+    const cloudNextReloginAt =
+      cloud?.hasCloudCredentials && cloudLastLoginAt
+        ? new Date(new Date(cloudLastLoginAt).getTime() + RELOGIN_INTERVAL_MS).toISOString()
+        : null;
     return {
       supported: false,
       unsupportedReason: support.reason,
@@ -244,6 +401,9 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
       cloudEnabled: cloud?.cloudEnabled ?? true,
       hasCloudSession: cloud?.hasCloudSession ?? false,
       sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
+      lastLoginAt: cloudLastLoginAt,
+      nextReloginAt: cloudNextReloginAt,
+      autoReloginIntervalMinutes: 40,
       hasCloudCredentials: cloud?.hasCloudCredentials ?? false,
       loginHint: cloud?.loginHint ?? null,
       credentialsUpdatedAt: cloud?.credentialsUpdatedAt ?? null,
@@ -266,6 +426,15 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
 
   // On local desktop, prefer live in-memory loop state when active, falling back to cloud logs if empty
   const useLocalLogs = state.logs.length > 0 || !cloud;
+  const hasSavedCreds = Boolean(cloud?.hasCloudCredentials || state.localCredentials);
+  const localLastLoginAt =
+    state.lastFreshLoginAtMs > 0
+      ? new Date(state.lastFreshLoginAtMs).toISOString()
+      : (cloud?.lastLoginAt ?? cloud?.sessionUpdatedAt ?? null);
+  const localNextReloginAt =
+    hasSavedCreds && localLastLoginAt
+      ? new Date(new Date(localLastLoginAt).getTime() + RELOGIN_INTERVAL_MS).toISOString()
+      : null;
   return {
     supported: true,
     unsupportedReason: null,
@@ -273,7 +442,10 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
     cloudEnabled: cloud?.cloudEnabled ?? true,
     hasCloudSession: cloud?.hasCloudSession ?? false,
     sessionUpdatedAt: cloud?.sessionUpdatedAt ?? null,
-    hasCloudCredentials: Boolean(cloud?.hasCloudCredentials || state.localCredentials),
+    lastLoginAt: localLastLoginAt,
+    nextReloginAt: localNextReloginAt,
+    autoReloginIntervalMinutes: 40,
+    hasCloudCredentials: hasSavedCreds,
     loginHint:
       cloud?.loginHint ??
       (state.localCredentials ? maskLoginId(state.localCredentials.loginId) : null),
@@ -336,6 +508,90 @@ export async function updateMonitorConfig(
   return state.config;
 }
 
+function clearAutoReloginTimer(): void {
+  const state = getState();
+  if (state.reloginTimer) {
+    clearTimeout(state.reloginTimer);
+    state.reloginTimer = null;
+  }
+}
+
+function markFreshLogin(timestampMs = Date.now()): void {
+  const state = getState();
+  state.lastFreshLoginAtMs = timestampMs;
+  saveLocalAuthState({ lastFreshLoginAtMs: timestampMs });
+  scheduleAutoRelogin();
+}
+
+function scheduleAutoRelogin(): void {
+  const state = getState();
+  clearAutoReloginTimer();
+  if (!state.context || !state.page || state.page.isClosed()) {
+    return;
+  }
+  if (state.lastFreshLoginAtMs <= 0) {
+    return;
+  }
+  const elapsed = Date.now() - state.lastFreshLoginAtMs;
+  const delayMs = Math.max(5_000, RELOGIN_INTERVAL_MS - elapsed);
+  state.reloginTimer = setTimeout(() => {
+    void runScheduledAutoRelogin();
+  }, delayMs);
+}
+
+async function runScheduledAutoRelogin(): Promise<void> {
+  const state = getState();
+  state.reloginTimer = null;
+
+  if (!state.context || !state.page || state.page.isClosed()) {
+    return;
+  }
+
+  if (state.reloginInFlight || state.checkingNow) {
+    state.reloginTimer = setTimeout(() => {
+      void runScheduledAutoRelogin();
+    }, 15_000);
+    return;
+  }
+
+  const creds = await resolveMonitorCredentials().catch(() => null);
+  if (!creds?.loginId || !creds?.password) {
+    return;
+  }
+
+  if (state.lastFreshLoginAtMs > 0 && Date.now() - state.lastFreshLoginAtMs < RELOGIN_INTERVAL_MS - 1_000) {
+    scheduleAutoRelogin();
+    return;
+  }
+
+  state.reloginInFlight = true;
+  try {
+    const reloginRes = await forceCredentialRelogin(state.page, creds.loginId, creds.password);
+    if (reloginRes.ok) {
+      markFreshLogin(Date.now());
+      state.lastError = null;
+      if (isDatabaseConfigured() && state.context) {
+        const freshState = await state.context.storageState().catch(() => null);
+        if (freshState) {
+          await saveCloudRefillSession(JSON.stringify(freshState), { markFreshLogin: true }).catch(() => {});
+        }
+        await updateCloudRefillRunMeta({ lastError: null }).catch(() => {});
+      }
+    } else {
+      state.lastError = reloginRes.reason || '40-minute auto-relogin failed.';
+      if (isDatabaseConfigured()) {
+        await updateCloudRefillRunMeta({ lastError: state.lastError }).catch(() => {});
+      }
+      // Retry in 2 minutes if auto-relogin failed
+      state.reloginTimer = setTimeout(() => {
+        void runScheduledAutoRelogin();
+      }, 120_000);
+    }
+  } finally {
+    state.reloginInFlight = false;
+  }
+}
+
 /**
  * Opens a dedicated Chrome window with a persistent profile so the user can log in once
  * and keep the session active for automated checks.
@@ -355,6 +611,7 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
     if (!state.page.url().includes('1win.win')) {
       await state.page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' });
     }
+    scheduleAutoRelogin();
     return getMonitorSnapshot();
   }
 
@@ -367,10 +624,56 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
     args: ['--start-maximized', '--disable-blink-features=AutomationControlled'],
   });
 
+  await context
+    .exposeFunction('__loginautoCaptureCreds', async (loginId: string, password: string) => {
+      const cleanId = typeof loginId === 'string' ? loginId.trim() : '';
+      if (!cleanId || typeof password !== 'string' || !password) return;
+      await saveMonitorCredentials({ loginId: cleanId, password }).catch(() => {});
+      markFreshLogin(Date.now());
+    })
+    .catch(() => {});
+
+  await context
+    .addInitScript(() => {
+      if (typeof window === 'undefined') return;
+      const captureIfLogin = () => {
+        if (!window.location.hostname.includes('1win.win') || !window.location.pathname.includes('/login')) {
+          return;
+        }
+        const passEl = document.querySelector<HTMLInputElement>(
+          'input[autocomplete="current-password"], input[type="password"]'
+        );
+        const userEl = document.querySelector<HTMLInputElement>(
+          'input[autocomplete="username"], input[placeholder*="Login" i], input[type="email"], input[type="tel"], input[name*="login" i], input[name*="email" i], input[type="text"]'
+        );
+        const loginId = userEl?.value?.trim() || '';
+        const password = passEl?.value || '';
+        const fn = (window as unknown as { __loginautoCaptureCreds?: (id: string, pw: string) => void })
+          .__loginautoCaptureCreds;
+        if (loginId && password && typeof fn === 'function') {
+          fn(loginId, password);
+        }
+      };
+
+      document.addEventListener('submit', captureIfLogin, true);
+      document.addEventListener(
+        'click',
+        (e) => {
+          const target = e.target as HTMLElement | null;
+          if (!target) return;
+          const btn = target.closest('button');
+          if (btn) captureIfLogin();
+        },
+        true
+      );
+    })
+    .catch(() => {});
+
   context.on('close', () => {
     const s = getState();
     s.context = null;
     s.page = null;
+    clearAutoReloginTimer();
     if (s.running) {
       s.running = false;
       s.checkingNow = false;
@@ -392,11 +695,33 @@ export async function openLoginBrowser(): Promise<MonitorSnapshot> {
   state.context = context;
   state.page = page;
 
+  await waitForAuthOrRefillReady(page, 4000).catch(() => 'unknown');
+  const creds = await resolveMonitorCredentials().catch(() => null);
+  if (page.url().includes('/login') && creds?.loginId && creds?.password) {
+    const loginRes = await attemptCredentialLogin(page, creds.loginId, creds.password);
+    if (loginRes.ok) {
+      markFreshLogin(Date.now());
+      if (isDatabaseConfigured()) {
+        const storageState = await context.storageState().catch(() => null);
+        if (storageState) {
+          await saveCloudRefillSession(JSON.stringify(storageState), { markFreshLogin: true }).catch(() => {});
+        }
+      }
+    }
+  } else if (!page.url().includes('/login')) {
+    if (state.lastFreshLoginAtMs === 0) {
+      markFreshLogin(Date.now());
+    } else {
+      scheduleAutoRelogin();
+    }
+  }
+
   return getMonitorSnapshot();
 }
 
 export async function closeLoginBrowser(): Promise<MonitorSnapshot> {
   await stopMonitorLoop();
+  clearAutoReloginTimer();
   const state = getState();
   if (state.context) {
     await state.context.close().catch(() => {});
@@ -483,9 +808,18 @@ export async function saveMonitorCredentials(input: {
   const state = getState();
   state.localCredentials = { loginId, password };
   state.lastError = null;
+  saveLocalAuthState({ credentials: state.localCredentials });
 
   if (isDatabaseConfigured()) {
     await saveCloudRefillCredentials({ loginId, password });
+  }
+
+  if (state.context && state.page && !state.page.isClosed()) {
+    if (state.lastFreshLoginAtMs === 0) {
+      markFreshLogin(Date.now());
+    } else {
+      scheduleAutoRelogin();
+    }
   }
 
   return getMonitorSnapshot();
@@ -494,6 +828,9 @@ export async function saveMonitorCredentials(input: {
 export async function clearMonitorCredentials(): Promise<MonitorSnapshot> {
   const state = getState();
   state.localCredentials = null;
+  state.lastFreshLoginAtMs = 0;
+  clearAutoReloginTimer();
+  saveLocalAuthState({ credentials: null, lastFreshLoginAtMs: 0 });
   if (isDatabaseConfigured()) {
     await clearCloudRefillCredentials();
   }
@@ -554,14 +891,16 @@ export async function loginWithMonitorCredentials(input?: {
       }
       throw new Error(reason);
     }
-    state.lastFreshLoginAtMs = Date.now();
+    markFreshLogin(Date.now());
   } else if (state.lastFreshLoginAtMs === 0) {
-    state.lastFreshLoginAtMs = Date.now();
+    markFreshLogin(Date.now());
+  } else {
+    scheduleAutoRelogin();
   }
 
   if (isDatabaseConfigured() && state.context) {
     const storageState = await state.context.storageState();
-    await saveCloudRefillSession(JSON.stringify(storageState));
+    await saveCloudRefillSession(JSON.stringify(storageState), { markFreshLogin: true });
   }
 
   state.lastError = null;
@@ -659,11 +998,11 @@ async function runCycle(): Promise<void> {
     ) {
       const reloginRes = await forceCredentialRelogin(state.page, creds.loginId, creds.password);
       if (reloginRes.ok) {
-        state.lastFreshLoginAtMs = Date.now();
+        markFreshLogin(Date.now());
         if (isDatabaseConfigured() && state.context) {
           const freshState = await state.context.storageState().catch(() => null);
           if (freshState) {
-            await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+            await saveCloudRefillSession(JSON.stringify(freshState), { markFreshLogin: true }).catch(() => {});
           }
         }
       }
@@ -683,7 +1022,7 @@ async function runCycle(): Promise<void> {
         if (result.outcome === 'AUTH_REQUIRED' && creds?.loginId && creds?.password) {
           const reloginRes = await forceCredentialRelogin(state.page, creds.loginId, creds.password);
           if (reloginRes.ok) {
-            state.lastFreshLoginAtMs = Date.now();
+            markFreshLogin(Date.now());
             result = await checkSingleId(state.page, playerId, state.config.amount, {
               loginEmail: creds.loginId,
               loginPassword: creds.password,
@@ -699,11 +1038,11 @@ async function runCycle(): Promise<void> {
         }
 
         if (result.reauthenticated) {
-          state.lastFreshLoginAtMs = Date.now();
+          markFreshLogin(Date.now());
           if (isDatabaseConfigured() && state.context) {
             const freshState = await state.context.storageState().catch(() => null);
             if (freshState) {
-              await saveCloudRefillSession(JSON.stringify(freshState)).catch(() => {});
+              await saveCloudRefillSession(JSON.stringify(freshState), { markFreshLogin: true }).catch(() => {});
             }
           }
         }
@@ -813,6 +1152,12 @@ export async function startMonitorLoop(): Promise<MonitorSnapshot> {
   if (state.config.ids.length === 0) {
     state.lastError = 'Add at least one player ID before starting.';
     return getMonitorSnapshot();
+  }
+
+  if (state.lastFreshLoginAtMs === 0) {
+    markFreshLogin(Date.now());
+  } else {
+    scheduleAutoRelogin();
   }
 
   state.running = true;
