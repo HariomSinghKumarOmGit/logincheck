@@ -273,14 +273,34 @@ function readLocalFileConfig() {
   }
 }
 
+async function safeQuery(pool, text, params = [], retries = 1) {
+  if (!pool) return null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await pool.query(text, params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < retries) {
+        console.warn(`[RefillMonitor CI] DB query warning (retrying): ${msg}`);
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        continue;
+      }
+      console.warn(`[RefillMonitor CI] DB query failed: ${msg}`);
+      return null;
+    }
+  }
+  return null;
+}
+
 async function persistStorageState(pool, context, options = {}) {
-  if (!pool || !getEncryptionKey()) return;
+  if (!pool || !getEncryptionKey() || !context) return;
   try {
     const freshState = await context.storageState();
     const encrypted = encryptText(JSON.stringify(freshState));
     if (encrypted) {
       if (options.markFreshLogin) {
-        await pool.query(
+        await safeQuery(
+          pool,
           `update public.refill_monitor_state
            set encrypted_storage_state = $1,
                session_updated_at = now(),
@@ -289,7 +309,8 @@ async function persistStorageState(pool, context, options = {}) {
           [encrypted]
         );
       } else {
-        await pool.query(
+        await safeQuery(
+          pool,
           `update public.refill_monitor_state
            set encrypted_storage_state = $1,
                session_updated_at = now()
@@ -306,7 +327,7 @@ async function persistStorageState(pool, context, options = {}) {
 async function triggerNextWorkflowRun(loopDurationSeconds) {
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
-  if (!token || !repo) return;
+  if (!token || !repo) return false;
 
   const workflowFile = process.env.WORKFLOW_FILE || 'refill-monitor.yml';
   const ref = process.env.GITHUB_REF_NAME || 'main';
@@ -320,45 +341,58 @@ async function triggerNextWorkflowRun(loopDurationSeconds) {
 
   try {
     const runsRes = await fetch(
-      `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/runs?per_page=10`,
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/runs?per_page=15`,
       { headers }
-    );
-    if (runsRes.ok) {
+    ).catch(() => null);
+    if (runsRes?.ok) {
       const runsData = await runsRes.json();
-      const pending = Array.isArray(runsData.workflow_runs)
+      const pendingDispatch = Array.isArray(runsData.workflow_runs)
         ? runsData.workflow_runs.some(
             (run) =>
               run &&
               Number(run.id) !== currentRunId &&
+              run.event === 'workflow_dispatch' &&
               ['queued', 'waiting', 'pending', 'requested'].includes(String(run.status))
           )
         : false;
-      if (pending) {
-        console.log('[RefillMonitor CI] Next workflow run is already queued; skipping self-dispatch.');
-        return;
+      if (pendingDispatch) {
+        console.log('[RefillMonitor CI] Next workflow_dispatch run is already queued; skipping self-dispatch.');
+        return true;
       }
     }
 
-    const dispatchRes = await fetch(
-      `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          ref,
-          inputs: { loop_duration_seconds: String(loopDurationSeconds) },
-        }),
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const dispatchRes = await fetch(
+          `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ref,
+              inputs: { loop_duration_seconds: String(loopDurationSeconds) },
+            }),
+          }
+        );
+        if (dispatchRes.ok) {
+          console.log(`[RefillMonitor CI] Dispatched next continuous run (${ref}, ${loopDurationSeconds}s).`);
+          return true;
+        }
+        const errText = await dispatchRes.text().catch(() => '');
+        console.warn(
+          `[RefillMonitor CI] Self-dispatch attempt ${attempt}/3 returned HTTP ${dispatchRes.status}: ${errText}`
+        );
+      } catch (err) {
+        console.warn(`[RefillMonitor CI] Self-dispatch attempt ${attempt}/3 failed:`, err);
       }
-    );
-    if (dispatchRes.ok) {
-      console.log(`[RefillMonitor CI] Dispatched next continuous run (${ref}, ${loopDurationSeconds}s).`);
-    } else {
-      const errText = await dispatchRes.text().catch(() => '');
-      console.warn(`[RefillMonitor CI] Self-dispatch returned HTTP ${dispatchRes.status}: ${errText}`);
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
     }
   } catch (err) {
     console.warn('[RefillMonitor CI] Failed to self-dispatch next run:', err);
   }
+  return false;
 }
 
 function resolveMonitorConfig(dbRow, localFileConfig) {
@@ -414,6 +448,84 @@ function resolveStoredCredentials(dbRow) {
   };
 }
 
+function isPausedInDb(dbRow, forceRun, loopStartedAtMs) {
+  if (!dbRow || dbRow.cloud_enabled !== false) return false;
+  if (!forceRun) return true;
+  const updatedAtMs = dbRow.updated_at ? new Date(dbRow.updated_at).getTime() : 0;
+  return updatedAtMs > loopStartedAtMs;
+}
+
+function isBrowserFatalError(err) {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /Target page, context or browser has been closed|Target closed|Target crashed|Session closed|Browser has been closed|Execution context was destroyed|Page crashed|Protocol error/i.test(
+    msg
+  );
+}
+
+function resolveStorageStateFromRow(dbRow) {
+  if (process.env.ONEWIN_STORAGE_STATE) {
+    try {
+      return parseStorageState(process.env.ONEWIN_STORAGE_STATE);
+    } catch (err) {
+      console.warn('[RefillMonitor CI] Failed to parse ONEWIN_STORAGE_STATE:', err);
+    }
+  }
+  if (dbRow?.encrypted_storage_state) {
+    try {
+      const decrypted = decryptText(dbRow.encrypted_storage_state);
+      if (decrypted) return parseStorageState(decrypted);
+    } catch (err) {
+      console.warn('[RefillMonitor CI] Failed to decrypt DB storageState:', err);
+    }
+  }
+  return null;
+}
+
+async function launchBrowserSession(storageState) {
+  const hasDisplay = Boolean(process.env.DISPLAY);
+  const browser = await chromium.launch({
+    headless: !hasDisplay,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+    ],
+  });
+
+  let healthy = true;
+  browser.on('disconnected', () => {
+    healthy = false;
+  });
+
+  const context = await browser.newContext({
+    ...(storageState ? { storageState } : {}),
+    viewport: { width: 1366, height: 850 },
+  });
+  const page = await context.newPage();
+
+  page.on('close', () => {
+    healthy = false;
+  });
+  page.on('crash', () => {
+    healthy = false;
+  });
+
+  return {
+    browser,
+    context,
+    page,
+    isHealthy() {
+      return healthy && browser.isConnected() && !page.isClosed();
+    },
+    async close() {
+      healthy = false;
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+    },
+  };
+}
+
 async function main() {
   const dbUrl = getDbConnectionString();
   let pool = null;
@@ -433,18 +545,34 @@ async function main() {
     pool = new Pool({
       connectionString,
       max: 4,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 20000,
+      query_timeout: 15000,
+      keepAlive: true,
       ssl: isLocal ? undefined : { rejectUnauthorized: false },
+    });
+    pool.on('error', (err) => {
+      console.error('[RefillMonitor CI] Idle Postgres pool error (recovered):', err?.message || err);
     });
     await ensureRefillTables(pool);
   }
 
+  let stopRequested = false;
+  const handleSignal = (sig) => {
+    console.log(`[RefillMonitor CI] Received ${sig}; finishing current step and shutting down cleanly.`);
+    stopRequested = true;
+  };
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+
   try {
     let dbRow = null;
     if (pool) {
-      const res = await pool.query(`select * from public.refill_monitor_state where id = 1 limit 1`);
-      dbRow = res.rows[0] ?? null;
+      const res = await safeQuery(pool, `select * from public.refill_monitor_state where id = 1 limit 1`);
+      dbRow = res?.rows?.[0] ?? null;
     }
 
+    const loopStartedAtMs = Date.now();
     const forceRun = process.env.FORCE_RUN === 'true';
     if (dbRow && dbRow.cloud_enabled === false && !forceRun) {
       console.log('[RefillMonitor CI] Cloud cron is paused in dashboard. Skipping run.');
@@ -454,154 +582,294 @@ async function main() {
 
     const localFileConfig = readLocalFileConfig();
     let { ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig);
+    const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
 
-    let browser = null;
+    let session = null;
     let shouldSelfChain = false;
 
-    try {
-      // Resolve 1win storageState (env secret first, then encrypted DB session)
-      let storageState = null;
-      if (process.env.ONEWIN_STORAGE_STATE) {
-        storageState = parseStorageState(process.env.ONEWIN_STORAGE_STATE);
-      } else if (dbRow?.encrypted_storage_state) {
-        const decrypted = decryptText(dbRow.encrypted_storage_state);
-        if (decrypted) storageState = parseStorageState(decrypted);
-      }
+    const hasTimeRemaining = () =>
+      loopDurationSeconds <= 0 ? false : Date.now() - loopStartedAtMs < loopDurationSeconds * 1000;
 
+    try {
+      let storageState = resolveStorageStateFromRow(dbRow);
       let { loginEmail, loginPassword } = resolveStoredCredentials(dbRow);
-      const loopDurationSeconds = Math.max(0, Number(process.env.LOOP_DURATION_SECONDS) || 0);
       let cycle = dbRow?.cycle_count ?? 0;
       let alertCount = dbRow?.alert_count ?? 0;
       let latestAlert = dbRow?.latest_alert ?? null;
       let lastError = null;
-
-      if (!storageState && (!loginEmail || !loginPassword)) {
-        cycle += 1;
-        const msg =
-          'No 1win login session or credentials found. Save your 1win credentials or sync a session in /refill-monitor.';
-        console.warn(`[RefillMonitor CI] ${msg}`);
-        if (pool) {
-          await pool.query(
-            `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-             values ($1, $2, $3, $4, $5, $6)`,
-            [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', msg, 'github-actions']
-          );
-          await pool.query(
-            `update public.refill_monitor_state
-             set cycle_count = $1,
-                 last_cycle_at = now(),
-                 last_source = 'github-actions',
-                 last_error = $2,
-                 updated_at = now()
-             where id = 1`,
-            [cycle, msg]
-          );
-        }
-        appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${msg}`);
-        return;
-      }
-
-      const hasDisplay = Boolean(process.env.DISPLAY);
-      browser = await chromium.launch({
-        headless: !hasDisplay,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-blink-features=AutomationControlled',
-        ],
-      });
-
-      const context = await browser.newContext({
-        ...(storageState ? { storageState } : {}),
-        viewport: { width: 1366, height: 850 },
-      });
-      const page = await context.newPage();
-      await gotoWithRetry(page, TARGET_URL);
-      const readyState = await waitForAuthOrRefillReady(page, 6000);
-
-      let authenticated =
-        !page.url().includes('/login') &&
-        (readyState === 'refill' || (await isAuthenticatedShellVisible(page)));
-      const wasInitiallyUnauthenticated = !authenticated;
+      let authenticated = false;
       let lastFreshLoginAtMs = dbRow?.last_login_at
         ? new Date(dbRow.last_login_at).getTime()
         : dbRow?.session_updated_at
           ? new Date(dbRow.session_updated_at).getTime()
           : 0;
-      if (authenticated && lastFreshLoginAtMs === 0) {
-        lastFreshLoginAtMs = Date.now();
-      }
+      let lastStatePersistAtMs = Date.now();
+      let consecutiveCycleFailures = 0;
 
-      if (!authenticated && loginEmail && loginPassword) {
-        console.log('[RefillMonitor CI] Session missing or expired; logging in with saved 1win credentials...');
-        const loginRes = page.url().includes('/login')
-          ? await attemptCredentialLogin(page, loginEmail, loginPassword)
-          : await forceCredentialRelogin(page, loginEmail, loginPassword);
-        if (loginRes.ok) {
-          authenticated = true;
-          lastFreshLoginAtMs = Date.now();
-          await persistStorageState(pool, context, { markFreshLogin: true });
-          if (pool) {
-            await pool.query(
-              `update public.refill_monitor_state set last_error = null, updated_at = now() where id = 1`
-            );
-          }
-          console.log('[RefillMonitor CI] Credential login succeeded; refreshed encrypted session in Postgres.');
-        } else {
-          const authMsg =
-            loginRes.reason ||
-            '1win credential login failed on /login. Check your saved credentials or sync a fresh session.';
-          cycle += 1;
-          console.warn(`[RefillMonitor CI] ${authMsg}`);
-          if (pool) {
-            await pool.query(
-              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-               values ($1, $2, $3, $4, $5, $6)`,
-              [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', authMsg, 'github-actions']
-            );
-            await pool.query(
-              `update public.refill_monitor_state
-               set cycle_count = $1,
-                   last_cycle_at = now(),
-                   last_source = 'github-actions',
-                   last_error = $2,
-                   updated_at = now()
-               where id = 1`,
-              [cycle, authMsg]
-            );
-          }
-          appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${authMsg}`);
-          return;
-        }
-      }
-      const loopStartedAtMs = Date.now();
-      let iteration = 0;
-
-      while (true) {
-        const cycleStartMs = Date.now();
-
-        if (iteration > 0 && pool) {
-          const res = await pool.query(`select * from public.refill_monitor_state where id = 1 limit 1`);
-          dbRow = res.rows[0] ?? dbRow;
-          if (dbRow && dbRow.cloud_enabled === false && !forceRun) {
-            console.log('[RefillMonitor CI] Cloud cron was paused in dashboard. Stopping loop.');
-            break;
-          }
+      const refreshDbState = async () => {
+        if (!pool) return;
+        const res = await safeQuery(pool, `select * from public.refill_monitor_state where id = 1 limit 1`);
+        if (res?.rows?.[0]) {
+          dbRow = res.rows[0];
           ({ ids, amount, intervalSeconds } = resolveMonitorConfig(dbRow, localFileConfig));
           ({ loginEmail, loginPassword } = resolveStoredCredentials(dbRow));
-          cycle = dbRow?.cycle_count ?? cycle;
-          alertCount = dbRow?.alert_count ?? alertCount;
+          cycle = Math.max(cycle, dbRow?.cycle_count ?? 0);
+          alertCount = Math.max(alertCount, dbRow?.alert_count ?? 0);
           latestAlert = dbRow?.latest_alert ?? latestAlert;
         }
+      };
 
-        if (ids.length === 0) {
-          console.warn('[RefillMonitor CI] No player IDs configured; stopping loop.');
+      const restartSession = async (reason) => {
+        console.log(`[RefillMonitor CI] Launching fresh Chromium session (${reason})...`);
+        if (session) {
+          if (authenticated && session.isHealthy()) {
+            try {
+              storageState = await session.context.storageState();
+            } catch {
+              // Ignore storage snapshot error on dying browser
+            }
+          }
+          await session.close();
+          session = null;
+        }
+        await refreshDbState();
+        const latestDbStorage = resolveStorageStateFromRow(dbRow);
+        if (latestDbStorage) {
+          storageState = latestDbStorage;
+        }
+        session = await launchBrowserSession(storageState);
+        authenticated = false;
+        await gotoWithRetry(session.page, TARGET_URL).catch(() => {});
+        const readyState = await waitForAuthOrRefillReady(session.page, 6000).catch(() => 'unknown');
+        authenticated =
+          !session.page.url().includes('/login') &&
+          (readyState === 'refill' || (await isAuthenticatedShellVisible(session.page)));
+        if (authenticated && lastFreshLoginAtMs === 0) {
+          lastFreshLoginAtMs = Date.now();
+        }
+      };
+
+      const ensureAuthenticatedWithRetry = async (reason, forceFreshRelogin = false) => {
+        let loginAttempt = 0;
+        let forceRelogin = forceFreshRelogin;
+
+        while (!stopRequested) {
+          await refreshDbState();
+          if (isPausedInDb(dbRow, forceRun, loopStartedAtMs)) {
+            return false;
+          }
+
+          if (!session || !session.isHealthy()) {
+            await restartSession('browser unhealthy during login').catch((err) => {
+              console.error('[RefillMonitor CI] Browser launch failed:', err);
+            });
+          }
+
+          if (session && session.isHealthy() && !forceRelogin) {
+            if (!session.page.url().includes('/home/refill')) {
+              await gotoWithRetry(session.page, TARGET_URL).catch(() => {});
+              await waitForAuthOrRefillReady(session.page, 5000).catch(() => 'unknown');
+            }
+            const okShell =
+              !session.page.url().includes('/login') &&
+              (await isAuthenticatedShellVisible(session.page));
+            if (okShell) {
+              authenticated = true;
+              lastError = null;
+              if (lastFreshLoginAtMs === 0) lastFreshLoginAtMs = Date.now();
+              await safeQuery(
+                pool,
+                `update public.refill_monitor_state set last_error = null, updated_at = now() where id = 1`
+              );
+              return true;
+            }
+          }
+
+          if (!loginEmail || !loginPassword) {
+            loginAttempt += 1;
+            const msg =
+              'No 1win login session or credentials found. Waiting for credentials or session sync in /refill-monitor...';
+            lastError = msg;
+            if (loginAttempt === 1 || loginAttempt % 5 === 0) {
+              cycle += 1;
+              console.warn(`[RefillMonitor CI] ${msg}`);
+              await safeQuery(
+                pool,
+                `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+                 values ($1, $2, $3, $4, $5, $6)`,
+                [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', msg, 'github-actions']
+              );
+            }
+            await safeQuery(
+              pool,
+              `update public.refill_monitor_state
+               set last_cycle_at = now(),
+                   last_source = 'github-actions',
+                   last_error = $1,
+                   updated_at = now()
+               where id = 1`,
+              [msg]
+            );
+
+            if (loopDurationSeconds <= 0 || !hasTimeRemaining()) {
+              return false;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 30_000));
+            forceRelogin = false;
+            continue;
+          }
+
+          loginAttempt += 1;
+          console.log(
+            `[RefillMonitor CI] Re-login attempt #${loginAttempt} (${reason}) for ${loginEmail}...`
+          );
+
+          let loginRes = { ok: false, reason: 'Browser unavailable' };
+          try {
+            if (session && session.isHealthy()) {
+              loginRes =
+                forceRelogin || !session.page.url().includes('/login')
+                  ? await forceCredentialRelogin(session.page, loginEmail, loginPassword)
+                  : await attemptCredentialLogin(session.page, loginEmail, loginPassword);
+            }
+          } catch (err) {
+            loginRes = {
+              ok: false,
+              reason: err instanceof Error ? err.message : 'Login attempt crashed',
+            };
+            if (isBrowserFatalError(err)) {
+              await restartSession('login crash').catch(() => {});
+            }
+          }
+
+          if (loginRes.ok && session && session.isHealthy()) {
+            authenticated = true;
+            lastError = null;
+            lastFreshLoginAtMs = Date.now();
+            storageState = await session.context.storageState().catch(() => storageState);
+            await persistStorageState(pool, session.context, { markFreshLogin: true });
+            await safeQuery(
+              pool,
+              `update public.refill_monitor_state set last_error = null, updated_at = now() where id = 1`
+            );
+            console.log(
+              `[RefillMonitor CI] Re-login succeeded on attempt #${loginAttempt}; session persisted.`
+            );
+            return true;
+          }
+
+          authenticated = false;
+          const failReason =
+            loginRes.reason || '1win credential login failed on /login. Retrying automatically...';
+          const backoffSec = Math.min(60, 10 + loginAttempt * 5);
+          lastError = `${failReason} (retrying in ${backoffSec}s, attempt #${loginAttempt})`;
+          console.warn(`[RefillMonitor CI] ${lastError}`);
+
+          if (loginAttempt === 1 || loginAttempt % 5 === 0) {
+            cycle += 1;
+            await safeQuery(
+              pool,
+              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+               values ($1, $2, $3, $4, $5, $6)`,
+              [cycle, ids[0] ?? '—', amount, 'AUTH_REQUIRED', lastError, 'github-actions']
+            );
+          }
+
+          await safeQuery(
+            pool,
+            `update public.refill_monitor_state
+             set last_cycle_at = now(),
+                 next_cycle_at = now() + ($2::integer || ' seconds')::interval,
+                 last_source = 'github-actions',
+                 last_error = $1,
+                 updated_at = now()
+             where id = 1`,
+            [lastError, backoffSec]
+          );
+
+          if (loopDurationSeconds <= 0 || !hasTimeRemaining()) {
+            return false;
+          }
+
+          if (loginAttempt % 3 === 0) {
+            await restartSession('periodic browser reset after repeated login failures').catch(() => {});
+          }
+
+          forceRelogin = true;
+          await new Promise((resolve) => setTimeout(resolve, backoffSec * 1000));
+        }
+
+        return false;
+      };
+
+      await restartSession('initial startup').catch((err) => {
+        console.warn('[RefillMonitor CI] Initial browser launch failed (will retry):', err);
+      });
+      let skipMainLoop = false;
+      if (!authenticated) {
+        const loggedIn = await ensureAuthenticatedWithRetry('initial startup session check', false);
+        if (!loggedIn) {
+          if (loopDurationSeconds <= 0) {
+            appendStepSummary(`### 1win Refill Monitor\n- ⚠️ **Auth Required**: ${lastError || 'Login failed'}`);
+            return;
+          }
+          skipMainLoop = true;
+        }
+      }
+
+      let iteration = 0;
+
+      while (!stopRequested && !skipMainLoop) {
+        const cycleStartMs = Date.now();
+
+        if (iteration > 0) {
+          await refreshDbState();
+        }
+
+        if (isPausedInDb(dbRow, forceRun, loopStartedAtMs)) {
+          console.log('[RefillMonitor CI] Cloud cron was paused in dashboard. Stopping loop.');
           break;
         }
 
-        cycle += 1;
-        lastError = null;
-        const results = [];
+        if (ids.length === 0) {
+          lastError = 'No player IDs configured. Add player IDs in /refill-monitor.';
+          console.warn(`[RefillMonitor CI] ${lastError} Waiting 30s...`);
+          await safeQuery(
+            pool,
+            `update public.refill_monitor_state
+             set last_cycle_at = now(),
+                 next_cycle_at = now() + interval '30 seconds',
+                 last_source = 'github-actions',
+                 last_error = $1,
+                 updated_at = now()
+             where id = 1`,
+            [lastError]
+          );
+          if (loopDurationSeconds <= 0 || !hasTimeRemaining()) break;
+          await new Promise((resolve) => setTimeout(resolve, 30_000));
+          iteration += 1;
+          continue;
+        }
+
+        if (!session || !session.isHealthy() || consecutiveCycleFailures >= 3) {
+          const reason =
+            consecutiveCycleFailures >= 3
+              ? `${consecutiveCycleFailures} consecutive cycle failures`
+              : 'browser or page closed/crashed';
+          consecutiveCycleFailures = 0;
+          await restartSession(reason);
+        }
+
+        if (!authenticated) {
+          const ok = await ensureAuthenticatedWithRetry('session not authenticated', false);
+          if (!ok) {
+            if (isPausedInDb(dbRow, forceRun, loopStartedAtMs) || loopDurationSeconds <= 0 || !hasTimeRemaining()) {
+              break;
+            }
+            iteration += 1;
+            continue;
+          }
+        }
 
         // Proactive 40-minute re-login so the 1win session stays fresh
         if (
@@ -611,63 +879,88 @@ async function main() {
           Date.now() - lastFreshLoginAtMs >= RELOGIN_INTERVAL_MS
         ) {
           console.log('[RefillMonitor CI] 40-minute scheduled re-login triggered; refreshing 1win session...');
-          const reloginRes = await forceCredentialRelogin(page, loginEmail, loginPassword);
-          if (reloginRes.ok) {
+          let reloginRes = { ok: false, reason: 'Scheduled re-login error' };
+          try {
+            reloginRes = await forceCredentialRelogin(session.page, loginEmail, loginPassword);
+          } catch (err) {
+            reloginRes = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+          }
+          if (reloginRes.ok && session.isHealthy()) {
             authenticated = true;
+            lastError = null;
             lastFreshLoginAtMs = Date.now();
-            await persistStorageState(pool, context, { markFreshLogin: true });
+            storageState = await session.context.storageState().catch(() => storageState);
+            await persistStorageState(pool, session.context, { markFreshLogin: true });
             console.log('[RefillMonitor CI] 40-minute scheduled re-login succeeded.');
           } else {
             console.warn(
               `[RefillMonitor CI] 40-minute scheduled re-login failed: ${reloginRes.reason || 'unknown error'}`
             );
-            if (page.url().includes('/login')) {
-              authenticated = false;
-              lastError =
-                reloginRes.reason || '40-minute scheduled re-login failed on /login.';
+            authenticated = false;
+            const ok = await ensureAuthenticatedWithRetry('40-minute scheduled re-login failed', true);
+            if (!ok) {
+              if (isPausedInDb(dbRow, forceRun, loopStartedAtMs) || loopDurationSeconds <= 0 || !hasTimeRemaining()) {
+                break;
+              }
+              iteration += 1;
+              continue;
             }
           }
         }
 
+        cycle += 1;
+        lastError = null;
+        const results = [];
+        let cycleHadHealthyResult = false;
+
         for (let idx = 0; idx < ids.length; idx += 1) {
+          if (stopRequested) break;
           const playerId = ids[idx];
+
           try {
-            let result = await checkSingleId(page, playerId, amount, {
+            if (!session || !session.isHealthy()) {
+              await restartSession('page closed mid-cycle');
+              if (!authenticated) {
+                const ok = await ensureAuthenticatedWithRetry('recovered after mid-cycle crash', false);
+                if (!ok) break;
+              }
+            }
+
+            let result = await checkSingleId(session.page, playerId, amount, {
               loginEmail,
               loginPassword,
             });
 
-            if (result.outcome === 'AUTH_REQUIRED' && loginEmail && loginPassword) {
-              console.log(`[RefillMonitor CI] Auth required on ID=${playerId}; attempting automatic re-login...`);
-              const reloginRes = await forceCredentialRelogin(page, loginEmail, loginPassword);
-              if (reloginRes.ok) {
-                authenticated = true;
-                lastFreshLoginAtMs = Date.now();
-                await persistStorageState(pool, context, { markFreshLogin: true });
-                result = await checkSingleId(page, playerId, amount, {
+            if (result.outcome === 'AUTH_REQUIRED') {
+              console.log(`[RefillMonitor CI] Auth required on ID=${playerId}; re-logging in until working...`);
+              authenticated = false;
+              const ok = await ensureAuthenticatedWithRetry(`auth required on ID ${playerId}`, true);
+              if (ok && session?.isHealthy()) {
+                result = await checkSingleId(session.page, playerId, amount, {
                   loginEmail,
                   loginPassword,
                   _reauthenticated: true,
                 });
               } else {
-                result = {
-                  outcome: 'AUTH_REQUIRED',
-                  message: reloginRes.reason || result.message,
-                  reauthenticated: false,
-                };
+                break;
               }
             }
 
             results.push({ playerId, ...result });
             console.log(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} outcome=${result.outcome} msg=${result.message}`);
 
-            if (pool) {
-              await pool.query(
-                `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-                 values ($1, $2, $3, $4, $5, $6)`,
-                [cycle, playerId, amount, result.outcome, result.message, 'github-actions']
-              );
+            if (result.outcome === 'ALERT' || result.outcome === 'IGNORED') {
+              cycleHadHealthyResult = true;
+            } else if (result.outcome === 'OTHER' && !/No notification message detected/i.test(result.message)) {
+              cycleHadHealthyResult = true;
             }
+
+            await safeQuery(
+              pool,
+              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+               values ($1, $2, $3, $4, $5, $6)`,
+              [cycle, playerId, amount, result.outcome, result.message, 'github-actions']
+            );
 
             if (result.outcome === 'ALERT') {
               alertCount += 1;
@@ -684,77 +977,105 @@ async function main() {
             if (result.outcome === 'AUTH_REQUIRED') {
               authenticated = false;
               lastError = result.message;
+              await ensureAuthenticatedWithRetry(`persistent auth required on ID ${playerId}`, true);
               break;
             }
 
-            if (result.reauthenticated) {
+            if (result.reauthenticated && session?.isHealthy()) {
               authenticated = true;
               lastFreshLoginAtMs = Date.now();
-              await persistStorageState(pool, context, { markFreshLogin: true });
-            } else if (!authenticated && !page.url().includes('/login')) {
-              authenticated = true;
-              if (wasInitiallyUnauthenticated) {
-                lastFreshLoginAtMs = Date.now();
-                await persistStorageState(pool, context, { markFreshLogin: true });
-              }
+              storageState = await session.context.storageState().catch(() => storageState);
+              await persistStorageState(pool, session.context, { markFreshLogin: true });
             }
           } catch (err) {
-            const onLogin = page.url().includes('/login');
+            const fatalBrowserErr = isBrowserFatalError(err);
+            let onLogin = false;
+            try {
+              onLogin = Boolean(session?.page && !session.page.isClosed() && session.page.url().includes('/login'));
+            } catch {
+              onLogin = false;
+            }
             const outcome = onLogin ? 'AUTH_REQUIRED' : 'ERROR';
             const msg = onLogin
-              ? 'Redirected to /login during check. Please sign in or sync a fresh 1win login session.'
+              ? 'Redirected to /login during check; recovering with auto re-login.'
               : err instanceof Error
                 ? err.message
                 : 'Unexpected check error';
             results.push({ playerId, outcome, message: msg });
             console.error(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} ${outcome}:`, msg);
-            if (pool) {
-              await pool.query(
-                `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
-                 values ($1, $2, $3, $4, $5, $6)`,
-                [cycle, playerId, amount, outcome, msg, 'github-actions']
-              );
-            }
-            if (onLogin) {
+            await safeQuery(
+              pool,
+              `insert into public.refill_monitor_logs (cycle, player_id, amount, outcome, message, source)
+               values ($1, $2, $3, $4, $5, $6)`,
+              [cycle, playerId, amount, outcome, msg, 'github-actions']
+            );
+
+            if (fatalBrowserErr) {
+              lastError = `Browser crashed (${msg}); restarting session...`;
+              await restartSession('checkSingleId fatal browser error').catch(() => {});
+              if (!authenticated) {
+                await ensureAuthenticatedWithRetry('browser crash recovery', false);
+              }
+            } else if (onLogin) {
               authenticated = false;
               lastError = msg;
+              await ensureAuthenticatedWithRetry('redirected to /login during check', false);
               break;
+            } else {
+              lastError = msg;
             }
           }
 
-          if (idx < ids.length - 1) {
-            await page.waitForTimeout(1000).catch(() => {});
+          if (!stopRequested && idx < ids.length - 1 && session?.isHealthy()) {
+            await session.page.waitForTimeout(1000).catch(() => {});
           }
         }
 
-        if (pool) {
-          await pool.query(
-            `update public.refill_monitor_state
-             set cycle_count = $1,
-                 alert_count = $2,
-                 last_cycle_at = now(),
-                 next_cycle_at = now() + ($5::integer || ' seconds')::interval,
-                 last_source = 'github-actions',
-                 last_error = $3,
-                 latest_alert = $4::jsonb,
-                 updated_at = now()
-             where id = 1`,
-            [
-              cycle,
-              alertCount,
-              lastError,
-              latestAlert ? JSON.stringify(latestAlert) : null,
-              intervalSeconds,
-            ]
-          );
+        if (cycleHadHealthyResult) {
+          consecutiveCycleFailures = 0;
+        } else if (results.length > 0) {
+          consecutiveCycleFailures += 1;
+        }
+
+        await safeQuery(
+          pool,
+          `update public.refill_monitor_state
+           set cycle_count = $1,
+               alert_count = $2,
+               last_cycle_at = now(),
+               next_cycle_at = now() + ($5::integer || ' seconds')::interval,
+               last_source = 'github-actions',
+               last_error = $3,
+               latest_alert = $4::jsonb,
+               updated_at = now()
+           where id = 1`,
+          [
+            cycle,
+            alertCount,
+            lastError,
+            latestAlert ? JSON.stringify(latestAlert) : null,
+            intervalSeconds,
+          ]
+        );
+
+        // Periodically refresh storageState every 10 minutes so DB always has recent session cookies
+        if (authenticated && session?.isHealthy() && Date.now() - lastStatePersistAtMs >= 10 * 60 * 1000) {
+          lastStatePersistAtMs = Date.now();
+          await persistStorageState(pool, session.context);
         }
 
         const lines = results.map(
           (r) => `- \`${r.playerId}\` (${amount} NPR): **${r.outcome}** — ${r.message}`
         );
-        appendStepSummary(`### 1win Refill Monitor (Cycle #${cycle})\n${lines.join('\n')}`);
+        if (lines.length > 0) {
+          appendStepSummary(`### 1win Refill Monitor (Cycle #${cycle})\n${lines.join('\n')}`);
+        }
 
-        if (!authenticated || loopDurationSeconds <= 0) {
+        if (
+          isPausedInDb(dbRow, forceRun, loopStartedAtMs) ||
+          loopDurationSeconds <= 0 ||
+          stopRequested
+        ) {
           break;
         }
 
@@ -770,46 +1091,49 @@ async function main() {
         iteration += 1;
       }
 
-      // Refresh encrypted session in Postgres if still authenticated
-      if (authenticated) {
-        await persistStorageState(pool, context);
+      if (authenticated && session?.isHealthy()) {
+        await persistStorageState(pool, session.context);
       }
 
-      if (process.env.SELF_CHAIN === 'true' && loopDurationSeconds > 0 && authenticated) {
-        let enabledNow = true;
-        if (pool) {
-          const checkRes = await pool
-            .query(`select cloud_enabled from public.refill_monitor_state where id = 1 limit 1`)
-            .catch(() => ({ rows: [] }));
-          if (checkRes.rows[0]?.cloud_enabled === false) {
-            enabledNow = false;
-          }
-        }
-        shouldSelfChain = enabledNow;
+      if (process.env.SELF_CHAIN === 'true' && loopDurationSeconds > 0 && !stopRequested) {
+        await refreshDbState();
+        shouldSelfChain = !isPausedInDb(dbRow, forceRun, loopStartedAtMs);
       }
 
-      await context.close().catch(() => {});
+      if (session) {
+        await session.close();
+        session = null;
+      }
 
       if (shouldSelfChain) {
         await triggerNextWorkflowRun(loopDurationSeconds);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Fatal refill monitor run error';
-      if (pool) {
-        await pool
-          .query(
-            `update public.refill_monitor_state
-             set last_source = 'github-actions',
-                 last_error = $1,
-                 updated_at = now()
-             where id = 1`,
-            [msg]
-          )
-          .catch(() => {});
+      await safeQuery(
+        pool,
+        `update public.refill_monitor_state
+         set last_source = 'github-actions',
+             last_error = $1,
+             updated_at = now()
+         where id = 1`,
+        [msg]
+      );
+      if (session) {
+        await session.close().catch(() => {});
+        session = null;
+      }
+      if (process.env.SELF_CHAIN === 'true' && loopDurationSeconds > 0 && !stopRequested) {
+        await refreshDbState().catch(() => {});
+        if (!isPausedInDb(dbRow, forceRun, loopStartedAtMs)) {
+          console.warn('[RefillMonitor CI] Fatal error occurred; waiting 15s then self-chaining recovery run...');
+          await new Promise((resolve) => setTimeout(resolve, 15_000));
+          await triggerNextWorkflowRun(loopDurationSeconds);
+        }
       }
       throw err;
     } finally {
-      if (browser) await browser.close().catch(() => {});
+      if (session) await session.close().catch(() => {});
     }
   } finally {
     if (pool) await pool.end().catch(() => {});

@@ -859,6 +859,9 @@ export async function loginWithMonitorCredentials(input?: {
 
   const support = getAutomationSupport();
   if (!support.supported) {
+    if (isDatabaseConfigured()) {
+      await saveCloudRefillConfig({ cloudEnabled: true }).catch(() => {});
+    }
     const dispatchResult = await triggerGitHubMonitorRun({ forceRun: true });
     return {
       snapshot: await getMonitorSnapshot(),
@@ -928,19 +931,50 @@ export async function triggerGitHubMonitorRun(options?: {
   }
 
   const branch = process.env.GITHUB_BRANCH || 'main';
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'Content-Type': 'application/json',
+  };
+
+  if (!options?.forceRun) {
+    try {
+      const runsRes = await fetch(
+        `https://api.github.com/repos/${repo}/actions/workflows/refill-monitor.yml/runs?per_page=10`,
+        { headers }
+      );
+      if (runsRes.ok) {
+        const runsData = (await runsRes.json()) as {
+          workflow_runs?: Array<{ status?: string }>;
+        };
+        const alreadyActive = Array.isArray(runsData.workflow_runs)
+          ? runsData.workflow_runs.some((r) =>
+              ['in_progress', 'queued', 'waiting', 'pending', 'requested'].includes(
+                String(r?.status)
+              )
+            )
+          : false;
+        if (alreadyActive) {
+          return {
+            triggered: true,
+            message: 'Cloud monitor is already running or queued.',
+          };
+        }
+      }
+    } catch {
+      // Ignore check error and proceed with dispatch
+    }
+  }
+
   const dispatchUrl = `https://api.github.com/repos/${repo}/actions/workflows/refill-monitor.yml/dispatches`;
   const requestInit: RequestInit = {
     method: 'POST',
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'X-GitHub-Api-Version': '2022-11-28',
-      'Content-Type': 'application/json',
-    },
+    headers,
     body: JSON.stringify({
       ref: branch,
       inputs: {
-        loop_duration_seconds: '840',
+        loop_duration_seconds: '18000',
         ...(options?.forceRun ? { force_run: true } : {}),
       },
     }),
@@ -961,7 +995,7 @@ export async function triggerGitHubMonitorRun(options?: {
 
   return {
     triggered: true,
-    message: 'Triggered. First cycle results will appear in ~30-60s and continue every 1m.',
+    message: 'Triggered. First cycle results will appear in ~30-60s and run continuously until paused.',
   };
 }
 
@@ -970,9 +1004,20 @@ async function runCycle(): Promise<void> {
   if (!state.running || state.checkingNow) return;
 
   if (!state.page || state.page.isClosed()) {
-    state.running = false;
-    state.lastError = 'Chrome window is not open. Click "Open Login Chrome Window" first.';
-    return;
+    if (state.context) {
+      try {
+        state.page = await state.context.newPage();
+        await gotoWithRetry(state.page, TARGET_URL);
+      } catch {
+        state.running = false;
+        state.lastError = 'Chrome window is not open. Click "Open Login Chrome Window" first.';
+        return;
+      }
+    } else {
+      state.running = false;
+      state.lastError = 'Chrome window is not open. Click "Open Login Chrome Window" first.';
+      return;
+    }
   }
 
   const ids = state.config.ids;

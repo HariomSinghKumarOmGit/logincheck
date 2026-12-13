@@ -2,8 +2,8 @@ name: 1win Refill Monitor Cron
 
 on:
   schedule:
-    # Watchdog fallback every 15 minutes in case a continuous self-chained run stops;
-    # each run loops every interval_seconds (default 20s, as low as 10s) for ~14 min and self-chains.
+    # Watchdog fallback every 15 minutes in case a continuous run stops or crashes unexpectedly;
+    # each run loops continuously for 5 hours (18000s) and self-chains seamlessly.
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
@@ -21,54 +21,228 @@ on:
         default: false
         type: boolean
       loop_duration_seconds:
-        description: 'Loop duration in seconds (840 = ~14 min continuous 1m cycles; 0 = single check)'
+        description: 'Loop duration in seconds (18000 = 5h continuous loop; 0 = single check)'
         required: false
-        default: '840'
+        default: '18000'
         type: string
 
 permissions:
   contents: read
   actions: write
 
-concurrency:
-  group: refill-monitor-cron
-  cancel-in-progress: false
-
 jobs:
   refill-monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 345
     steps:
+      - name: Preflight overlap guard
+        id: guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import time
+          import urllib.request
+
+          token = os.environ.get("GITHUB_TOKEN", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          current_run_id = int(os.environ.get("GITHUB_RUN_ID") or "0")
+          force_run = os.environ.get("FORCE_RUN", "") == "true"
+          output_path = os.environ["GITHUB_OUTPUT"]
+
+          def write_output(should_run: bool):
+              with open(output_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"should_run={'true' if should_run else 'false'}\n")
+
+          if not token or not repo:
+              write_output(True)
+              raise SystemExit(0)
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/refill-monitor.yml/runs?per_page=15"
+
+          def fetch_runs():
+              req = urllib.request.Request(runs_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  return json.load(resp).get("workflow_runs", [])
+
+          def is_recent_active(run):
+              if run.get("status") != "in_progress":
+                  return False
+              started = run.get("run_started_at") or run.get("created_at")
+              if not started:
+                  return True
+              try:
+                  ts = datetime.datetime.fromisoformat(started.replace("Z", "+00:00"))
+                  age_min = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds() / 60.0
+                  return age_min < 340
+              except Exception:
+                  return True
+
+          try:
+              runs = fetch_runs()
+              others = [r for r in runs if r and int(r.get("id") or 0) != current_run_id]
+
+              if event == "schedule":
+                  active = [r for r in others if is_recent_active(r)]
+                  pending_dispatch = [
+                      r for r in others
+                      if r.get("event") == "workflow_dispatch"
+                      and r.get("status") in {"queued", "waiting", "pending", "requested"}
+                  ]
+                  if active or pending_dispatch:
+                      print("Another refill-monitor run is already active or queued; watchdog standing down.")
+                      write_output(False)
+                      raise SystemExit(0)
+                  write_output(True)
+                  raise SystemExit(0)
+
+              # For workflow_dispatch (self-chain or manual Run Now), wait up to 90s for any older run finishing up
+              for _ in range(18):
+                  older_active = [
+                      r for r in others
+                      if int(r.get("id") or 0) < current_run_id and is_recent_active(r)
+                  ]
+                  if not older_active:
+                      write_output(True)
+                      raise SystemExit(0)
+                  print(f"Waiting for previous run #{older_active[0].get('run_number')} to finish closing...")
+                  time.sleep(5)
+                  runs = fetch_runs()
+                  others = [r for r in runs if r and int(r.get("id") or 0) != current_run_id]
+
+              older_active = [
+                  r for r in others
+                  if int(r.get("id") or 0) < current_run_id and is_recent_active(r)
+              ]
+              if older_active and not force_run:
+                  print(f"Run #{older_active[0].get('run_number')} is still actively running; standing down to avoid duplicate browser.")
+                  write_output(False)
+                  raise SystemExit(0)
+
+              write_output(True)
+          except SystemExit:
+              raise
+          except Exception as exc:
+              print(f"Preflight guard check warning (continuing): {exc}")
+              write_output(True)
+          PY
+
       - name: Checkout repository
+        if: steps.guard.outputs.should_run == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js
+        if: steps.guard.outputs.should_run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Cache node_modules
         id: cache-node-modules
+        if: steps.guard.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: node_modules
           key: ${{ runner.os }}-refill-node-modules-${{ hashFiles('package-lock.json', 'package.json') }}
 
       - name: Install dependencies (once per lockfile change)
-        if: steps.cache-node-modules.outputs.cache-hit != 'true'
-        run: npm install --omit=dev --no-audit --no-fund
+        if: steps.guard.outputs.should_run == 'true' && steps.cache-node-modules.outputs.cache-hit != 'true'
+        run: |
+          for attempt in 1 2 3; do
+            npm install --omit=dev --no-audit --no-fund && break
+            echo "npm install attempt ${attempt} failed; retrying in 10s..."
+            sleep 10
+          done
+
+      - name: Check if Cloud Cron is enabled
+        id: enabled
+        if: steps.guard.outputs.should_run == 'true'
+        env:
+          POSTGRES_URL: ${{ secrets.POSTGRES_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            (async () => {
+              const forceRun = process.env.FORCE_RUN === "true";
+              const dbUrl = process.env.POSTGRES_URL || process.env.DATABASE_URL || "";
+              if (forceRun || !dbUrl) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, "enabled=true\n");
+                return;
+              }
+              let pool = null;
+              try {
+                const { Pool } = require("pg");
+                const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
+                let cs = dbUrl;
+                if (!isLocal) {
+                  try { const u = new URL(dbUrl); u.searchParams.delete("sslmode"); cs = u.toString(); } catch {}
+                }
+                pool = new Pool({ connectionString: cs, max: 1, connectionTimeoutMillis: 8000, ssl: isLocal ? undefined : { rejectUnauthorized: false } });
+                const res = await pool.query("select cloud_enabled from public.refill_monitor_state where id = 1 limit 1");
+                const enabled = res.rows[0]?.cloud_enabled !== false;
+                if (!enabled) {
+                  console.log("[RefillMonitor CI] Cloud cron is paused in dashboard. Skipping Playwright setup.");
+                }
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `enabled=${enabled ? "true" : "false"}\n`);
+              } catch {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, "enabled=true\n");
+              } finally {
+                if (pool) await pool.end().catch(() => {});
+              }
+            })();
+          '
 
       - name: Cache Playwright Chromium
         id: cache-playwright
+        if: steps.guard.outputs.should_run == 'true' && steps.enabled.outputs.enabled != 'false'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json', 'package.json') }}
 
       - name: Install Playwright Chromium and OS deps
-        run: npx playwright-core install chromium --with-deps
+        if: steps.guard.outputs.should_run == 'true' && steps.enabled.outputs.enabled != 'false'
+        env:
+          CACHE_HIT: ${{ steps.cache-playwright.outputs.cache-hit }}
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if [ "${CACHE_HIT}" = "true" ] && [ -n "$(find ~/.cache/ms-playwright -maxdepth 2 -name 'chromium-*' 2>/dev/null)" ]; then
+              if npx playwright-core install-deps chromium; then
+                ok=1
+                break
+              fi
+            else
+              if npx playwright-core install chromium --with-deps; then
+                ok=1
+                break
+              fi
+            fi
+            echo "Playwright setup attempt ${attempt}/3 failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "${ok}" -ne 1 ]; then
+            echo "Playwright setup failed after 3 attempts."
+            exit 1
+          fi
 
       - name: Run 1win Refill Monitor
+        if: steps.guard.outputs.should_run == 'true' && steps.enabled.outputs.enabled != 'false'
         env:
           POSTGRES_URL: ${{ secrets.POSTGRES_URL }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -85,7 +259,7 @@ jobs:
           REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
           LOOP_INTERVAL_SECONDS: ${{ vars.LOOP_INTERVAL_SECONDS }}
           FORCE_RUN: ${{ inputs.force_run }}
-          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '840' || inputs.loop_duration_seconds || '840' }}
+          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '18000' || inputs.loop_duration_seconds || '18000' }}
           SELF_CHAIN: 'true'
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -98,3 +272,73 @@ jobs:
           else
             node scripts/refill-monitor-ci.mjs
           fi
+
+      - name: Recover & self-chain on unexpected step failure
+        if: failure() && steps.guard.outputs.should_run == 'true' && steps.enabled.outputs.enabled != 'false'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '18000' || inputs.loop_duration_seconds || '18000' }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import time
+          import urllib.request
+
+          token = os.environ.get("GITHUB_TOKEN", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          ref = os.environ.get("GITHUB_REF_NAME") or "main"
+          current_run_id = int(os.environ.get("GITHUB_RUN_ID") or "0")
+          duration = os.environ.get("LOOP_DURATION_SECONDS") or "18000"
+          if not token or not repo or int(duration) <= 0:
+              raise SystemExit(0)
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Content-Type": "application/json",
+          }
+
+          try:
+              runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/refill-monitor.yml/runs?per_page=10"
+              with urllib.request.urlopen(urllib.request.Request(runs_url, headers=headers), timeout=10) as resp:
+                  runs = json.load(resp).get("workflow_runs", [])
+
+              if any(
+                  r and int(r.get("id") or 0) != current_run_id
+                  and r.get("status") in {"in_progress", "queued", "waiting", "pending", "requested"}
+                  for r in runs
+              ):
+                  print("Another run is already active or queued; skipping failure recovery dispatch.")
+                  raise SystemExit(0)
+
+              now = datetime.datetime.now(datetime.timezone.utc)
+              recent_failures = 0
+              for r in runs:
+                  if r and r.get("conclusion") == "failure" and r.get("created_at"):
+                      ts = datetime.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                      if (now - ts).total_seconds() < 900:
+                          recent_failures += 1
+
+              if recent_failures >= 3:
+                  print("3+ failures in last 15m; letting 15m schedule watchdog retry to avoid tight loop.")
+                  raise SystemExit(0)
+
+              time.sleep(25)
+              dispatch_url = f"https://api.github.com/repos/{repo}/actions/workflows/refill-monitor.yml/dispatches"
+              body = json.dumps({"ref": ref, "inputs": {"loop_duration_seconds": str(duration)}}).encode()
+              with urllib.request.urlopen(
+                  urllib.request.Request(dispatch_url, data=body, headers=headers, method="POST"),
+                  timeout=10,
+              ) as resp:
+                  print(f"Dispatched recovery run ({resp.status}).")
+          except SystemExit:
+              raise
+          except Exception as exc:
+              print(f"Failure recovery dispatch warning: {exc}")
+          PY

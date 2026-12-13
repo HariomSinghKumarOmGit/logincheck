@@ -696,10 +696,14 @@ export async function attemptCredentialLogin(page, loginId, password) {
   if (!isLoginUrl(page.url())) {
     if (!page.url().includes('/home/refill')) {
       await gotoWithRetry(page, TARGET_URL).catch(() => {});
-      await waitForAuthOrRefillReady(page, 4500);
+    }
+    const state = await waitForAuthOrRefillReady(page, 5000);
+    if (!isLoginUrl(page.url()) && (state === 'refill' || (await isAuthenticatedShellVisible(page)))) {
+      return { ok: true };
     }
     if (!isLoginUrl(page.url())) {
-      return { ok: true };
+      await gotoWithRetry(page, 'https://1win.win/login').catch(() => {});
+      await waitForAuthOrRefillReady(page, 5000);
     }
   }
 
@@ -714,10 +718,12 @@ export async function attemptCredentialLogin(page, loginId, password) {
     await userInput.waitFor({ state: 'visible', timeout: 8000 });
     await passInput.waitFor({ state: 'visible', timeout: 8000 });
   } catch {
-    if (!isLoginUrl(page.url()) || (await isAuthenticatedShellVisible(page))) {
+    if (!isLoginUrl(page.url())) {
       await gotoWithRetry(page, TARGET_URL).catch(() => {});
-      await waitForAuthOrRefillReady(page, 4500);
-      if (!isLoginUrl(page.url())) return { ok: true };
+      const state = await waitForAuthOrRefillReady(page, 5000);
+      if (!isLoginUrl(page.url()) && (state === 'refill' || (await isAuthenticatedShellVisible(page)))) {
+        return { ok: true };
+      }
     }
     return {
       ok: false,
@@ -727,8 +733,10 @@ export async function attemptCredentialLogin(page, loginId, password) {
 
   const apiTracker = attachApiResponseTracker(page);
   try {
+    await userInput.click().catch(() => {});
     await userInput.fill('');
     await userInput.fill(cleanId);
+    await passInput.click().catch(() => {});
     await passInput.fill('');
     await passInput.fill(password);
 
@@ -757,11 +765,17 @@ export async function attemptCredentialLogin(page, loginId, password) {
             await page.waitForTimeout(200);
           }
         }
+        let readyState = 'unknown';
         if (!page.url().includes('/home/refill')) {
           await gotoWithRetry(page, TARGET_URL).catch(() => {});
-          await waitForAuthOrRefillReady(page, 5000);
+          readyState = await waitForAuthOrRefillReady(page, 6000);
+        } else {
+          readyState = await waitForAuthOrRefillReady(page, 4000);
         }
-        if (!isLoginUrl(page.url())) {
+        if (
+          !isLoginUrl(page.url()) &&
+          (readyState === 'refill' || (await isAuthenticatedShellVisible(page)))
+        ) {
           return { ok: true };
         }
       }
@@ -834,6 +848,7 @@ export async function attemptCredentialLogin(page, loginId, password) {
   } finally {
     apiTracker.detach();
     await endToastCapture(page);
+    await dismissModalIfOpen(page).catch(() => {});
   }
 }
 
@@ -853,6 +868,19 @@ export async function forceCredentialRelogin(page, loginId, password) {
 
   try {
     await page.context().clearCookies().catch(() => {});
+    if (page.url().includes('1win.win')) {
+      await page
+        .evaluate(() => {
+          try {
+            window.localStorage.clear();
+            window.sessionStorage.clear();
+          } catch {
+            // Ignore storage access errors
+          }
+        })
+        .catch(() => {});
+    }
+    await gotoWithRetry(page, 'https://1win.win/login');
     await page
       .evaluate(() => {
         try {
@@ -863,7 +891,10 @@ export async function forceCredentialRelogin(page, loginId, password) {
         }
       })
       .catch(() => {});
-    await gotoWithRetry(page, 'https://1win.win/login');
+    await page.context().clearCookies().catch(() => {});
+    if (!isLoginUrl(page.url())) {
+      await gotoWithRetry(page, 'https://1win.win/login');
+    }
     await waitForAuthOrRefillReady(page, 5000);
   } catch (err) {
     return {
@@ -942,7 +973,18 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
         }
         await idInput.waitFor({ state: 'visible', timeout: 12000 });
       } else {
-        throw err;
+        // Reload /home/refill once if the SPA hung or rendered blank
+        await gotoWithRetry(page, TARGET_URL).catch(() => {});
+        await waitForAuthOrRefillReady(page, 6000);
+        if (isLoginUrl(page.url())) {
+          const ok = await ensureLoggedIn();
+          if (!ok) {
+            return authFail('Session expired to /login after reloading refill page.');
+          }
+        }
+        await idInput.waitFor({ state: 'visible', timeout: 12000 }).catch(() => {
+          throw err;
+        });
       }
     }
 
@@ -1227,5 +1269,6 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
   } finally {
     apiTracker.detach();
     await endToastCapture(page);
+    await dismissModalIfOpen(page).catch(() => {});
   }
 }

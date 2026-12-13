@@ -1057,7 +1057,7 @@ export default function RefillMonitorPage() {
         setFeedback({
           type: data.dispatchResult.triggered ? 'success' : 'error',
           text: data.dispatchResult.triggered
-            ? 'Credentials saved & triggered. First cycle results will appear in ~30-60s and continue every 1m.'
+            ? 'Credentials saved & triggered. First cycle results will appear in ~30-60s and run continuously until paused.'
             : `Credentials saved, but cloud trigger failed: ${data.dispatchResult.message}`,
         });
       } else {
@@ -1166,7 +1166,9 @@ export default function RefillMonitorPage() {
           cloudEnabled: nextEnabled,
         }),
       });
-      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      const data = await parseJsonSafe<
+        MonitorSnapshot & { error?: string; dispatchResult?: { triggered: boolean; message: string } }
+      >(res);
       if (!res.ok || !data) {
         setFeedback({
           type: 'error',
@@ -1177,8 +1179,10 @@ export default function RefillMonitorPage() {
         setFeedback({
           type: 'success',
           text: nextEnabled
-            ? 'Cloud Cron enabled. Next scheduled run will check all IDs.'
-            : 'Cloud Cron paused. Scheduled runs will skip checks until re-enabled.',
+            ? data.dispatchResult?.triggered
+              ? `Cloud Cron resumed. ${data.dispatchResult.message}`
+              : 'Cloud Cron enabled. Continuous monitoring is active.'
+            : 'Cloud Cron paused. Running loop will stop after the current check.',
         });
       }
     } catch (err) {

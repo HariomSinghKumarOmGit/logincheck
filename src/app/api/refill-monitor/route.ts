@@ -101,6 +101,14 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    if (body.action === 'set_cloud_enabled' && body.cloudEnabled === true) {
+      if (!getAutomationSupport().supported) {
+        const dispatchResult = await triggerGitHubMonitorRun();
+        const snapshot = await getMonitorSnapshot();
+        return NextResponse.json({ ...snapshot, dispatchResult });
+      }
+    }
+
     if (body.action === 'trigger_github') {
       const result = await triggerGitHubMonitorRun();
       const snapshot = await getMonitorSnapshot();
