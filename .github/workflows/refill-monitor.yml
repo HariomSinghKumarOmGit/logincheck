@@ -15,6 +15,10 @@ on:
         description: 'Optional amount override (NPR)'
         required: false
         type: string
+      interval_seconds:
+        description: 'Optional interval override (seconds, min 10)'
+        required: false
+        type: string
       force_run:
         description: 'Run even if paused in dashboard'
         required: false
@@ -255,8 +259,11 @@ jobs:
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_DEFAULT_CHAT_ID: ${{ secrets.TELEGRAM_DEFAULT_CHAT_ID }}
-          REFILL_MONITOR_IDS: ${{ inputs.ids || vars.REFILL_MONITOR_IDS }}
-          REFILL_MONITOR_AMOUNT: ${{ inputs.amount || vars.REFILL_MONITOR_AMOUNT }}
+          INPUT_IDS: ${{ inputs.ids }}
+          INPUT_AMOUNT: ${{ inputs.amount }}
+          INPUT_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
+          REFILL_MONITOR_IDS: ${{ vars.REFILL_MONITOR_IDS }}
+          REFILL_MONITOR_AMOUNT: ${{ vars.REFILL_MONITOR_AMOUNT }}
           LOOP_INTERVAL_SECONDS: ${{ vars.LOOP_INTERVAL_SECONDS }}
           FORCE_RUN: ${{ inputs.force_run }}
           LOOP_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '18000' || inputs.loop_duration_seconds || '18000' }}

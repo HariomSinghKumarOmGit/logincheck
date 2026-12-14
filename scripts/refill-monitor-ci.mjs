@@ -99,7 +99,7 @@ async function ensureRefillTables(pool) {
       id integer primary key default 1 check (id = 1),
       ids jsonb not null default '["22187128", "2338464"]'::jsonb,
       amount integer not null default 1000,
-      interval_seconds integer not null default 60,
+      interval_seconds integer not null default 20,
       cloud_enabled boolean not null default true,
       cycle_count integer not null default 0,
       alert_count integer not null default 0,
@@ -396,28 +396,46 @@ async function triggerNextWorkflowRun(loopDurationSeconds) {
 }
 
 function resolveMonitorConfig(dbRow, localFileConfig) {
+  const inputIds = parseIds(process.env.INPUT_IDS);
   const envIds = parseIds(process.env.REFILL_MONITOR_IDS);
   const dbIds = Array.isArray(dbRow?.ids) ? dbRow.ids.map(String).filter(Boolean) : [];
   const fileIds = Array.isArray(localFileConfig.ids) ? localFileConfig.ids.map(String).filter(Boolean) : [];
-  const ids = envIds.length > 0 ? envIds : dbIds.length > 0 ? dbIds : fileIds.length > 0 ? fileIds : ['22187128', '2338464'];
+  const ids =
+    inputIds.length > 0
+      ? inputIds
+      : dbIds.length > 0
+        ? dbIds
+        : envIds.length > 0
+          ? envIds
+          : fileIds.length > 0
+            ? fileIds
+            : ['22187128', '2338464'];
 
+  const inputAmount = Number(process.env.INPUT_AMOUNT);
   const envAmount = Number(process.env.REFILL_MONITOR_AMOUNT);
   const amount =
-    Number.isFinite(envAmount) && envAmount >= 150
-      ? Math.round(envAmount)
+    Number.isFinite(inputAmount) && inputAmount >= 150
+      ? Math.round(inputAmount)
       : typeof dbRow?.amount === 'number' && dbRow.amount > 0
         ? dbRow.amount
-        : typeof localFileConfig.amount === 'number' && localFileConfig.amount > 0
-          ? localFileConfig.amount
-          : 1000;
+        : Number.isFinite(envAmount) && envAmount >= 150
+          ? Math.round(envAmount)
+          : typeof localFileConfig.amount === 'number' && localFileConfig.amount > 0
+            ? localFileConfig.amount
+            : 1000;
 
+  const inputInterval = Number(process.env.INPUT_INTERVAL_SECONDS);
   const envInterval = Number(process.env.LOOP_INTERVAL_SECONDS);
   const intervalSeconds =
-    Number.isFinite(envInterval) && envInterval >= 10
-      ? Math.round(envInterval)
+    Number.isFinite(inputInterval) && inputInterval >= 10
+      ? Math.round(inputInterval)
       : typeof dbRow?.interval_seconds === 'number' && dbRow.interval_seconds >= 10
-        ? dbRow.interval_seconds
-        : 20;
+        ? Math.round(dbRow.interval_seconds)
+        : Number.isFinite(envInterval) && envInterval >= 10
+          ? Math.round(envInterval)
+          : typeof localFileConfig.intervalSeconds === 'number' && localFileConfig.intervalSeconds >= 10
+            ? Math.round(localFileConfig.intervalSeconds)
+            : 20;
 
   return { ids, amount, intervalSeconds };
 }
@@ -926,6 +944,7 @@ async function main() {
               }
             }
 
+            const checkStartedAtMs = Date.now();
             let result = await checkSingleId(session.page, playerId, amount, {
               loginEmail,
               loginPassword,
@@ -946,8 +965,11 @@ async function main() {
               }
             }
 
+            const checkElapsedSec = ((Date.now() - checkStartedAtMs) / 1000).toFixed(1);
             results.push({ playerId, ...result });
-            console.log(`[RefillMonitor CI] Cycle=${cycle} ID=${playerId} outcome=${result.outcome} msg=${result.message}`);
+            console.log(
+              `[RefillMonitor CI] Cycle=${cycle} ID=${playerId} outcome=${result.outcome} check=${checkElapsedSec}s msg=${result.message}`
+            );
 
             if (result.outcome === 'ALERT' || result.outcome === 'IGNORED') {
               cycleHadHealthyResult = true;
@@ -1037,13 +1059,16 @@ async function main() {
           consecutiveCycleFailures += 1;
         }
 
+        const cycleDurationMs = Date.now() - cycleStartMs;
+        let waitMs = Math.max(1_000, intervalSeconds * 1000 - cycleDurationMs);
+
         await safeQuery(
           pool,
           `update public.refill_monitor_state
            set cycle_count = $1,
                alert_count = $2,
                last_cycle_at = now(),
-               next_cycle_at = now() + ($5::integer || ' seconds')::interval,
+               next_cycle_at = now() + ($5::integer || ' milliseconds')::interval,
                last_source = 'github-actions',
                last_error = $3,
                latest_alert = $4::jsonb,
@@ -1054,7 +1079,7 @@ async function main() {
             alertCount,
             lastError,
             latestAlert ? JSON.stringify(latestAlert) : null,
-            intervalSeconds,
+            Math.round(waitMs),
           ]
         );
 
@@ -1079,15 +1104,32 @@ async function main() {
           break;
         }
 
-        const cycleDurationMs = Date.now() - cycleStartMs;
-        const waitMs = Math.max(5_000, intervalSeconds * 1000 - cycleDurationMs);
         const elapsedMs = Date.now() - loopStartedAtMs;
         if (elapsedMs + waitMs > loopDurationSeconds * 1000) {
           break;
         }
 
-        console.log(`[RefillMonitor CI] Waiting ${Math.round(waitMs / 1000)}s before next cycle...`);
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        console.log(
+          `[RefillMonitor CI] Cycle #${cycle} finished in ${(cycleDurationMs / 1000).toFixed(1)}s (target interval: ${intervalSeconds}s); waiting ${(waitMs / 1000).toFixed(1)}s before next cycle...`
+        );
+
+        // Sleep in short slices so DB config changes (e.g. shortening interval or pausing) take effect quickly
+        let sleepRemainingMs = waitMs;
+        while (sleepRemainingMs > 0 && !stopRequested) {
+          const prevInterval = intervalSeconds;
+          const sliceMs = Math.min(sleepRemainingMs, 5_000);
+          await new Promise((resolve) => setTimeout(resolve, sliceMs));
+          sleepRemainingMs -= sliceMs;
+          if (sleepRemainingMs > 0 && pool) {
+            await refreshDbState();
+            if (isPausedInDb(dbRow, forceRun, loopStartedAtMs)) {
+              break;
+            }
+            if (intervalSeconds !== prevInterval) {
+              sleepRemainingMs = Math.max(0, intervalSeconds * 1000 - (Date.now() - cycleStartMs));
+            }
+          }
+        }
         iteration += 1;
       }
 

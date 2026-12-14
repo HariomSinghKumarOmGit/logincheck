@@ -265,6 +265,8 @@ export async function readCapturedToast(page) {
     const all = Array.from(document.querySelectorAll('div, section, p, span, li'));
     for (const el of all) {
       if (seenEls.has(el)) continue;
+      const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!rawText || rawText.length > 260) continue;
       if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
       if (el.querySelectorAll('a').length > 1 || el.querySelectorAll('a, button').length > 2) {
         continue;
@@ -362,6 +364,8 @@ export async function readInlineFormError(page) {
       )
     );
     for (const el of nodes) {
+      const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!rawText || rawText.length > 240) continue;
       if (el.closest('[role="dialog"], [aria-modal="true"]')) continue;
       if (el.querySelector('input, button, select, textarea')) continue;
       if (
@@ -586,12 +590,14 @@ function attachApiResponseTracker(page) {
       }
 
       if (status === 401 || status === 403 || message || method !== 'GET') {
+        const isBusinessMessage =
+          Boolean(message) && ['ALERT', 'IGNORED'].includes(classifyToastMessage(message).outcome);
         entries.push({
           url,
           method,
           status,
           message,
-          isAuthError: status === 401 || status === 403,
+          isAuthError: (status === 401 || status === 403) && !isBusinessMessage,
         });
       }
     } catch {
@@ -1030,18 +1036,6 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
       const searchApiMsg = apiTracker.getLatestMessage();
       const authErr = apiTracker.getAuthError();
 
-      if (authErr && !authOptions._retriedOnAuth) {
-        const ok = await ensureLoggedIn(true);
-        if (ok) {
-          return checkSingleId(page, playerId, amount, {
-            ...authOptions,
-            _retriedOnAuth: true,
-            _reauthenticated: reauthenticated,
-          });
-        }
-        return authFail(`1win returned HTTP ${authErr.status} (${authErr.message || 'Unauthorized'}).`);
-      }
-
       const earlyMsg = searchToast || searchInline || searchApiMsg;
       if (earlyMsg) {
         const classified = classifyToastMessage(earlyMsg);
@@ -1063,6 +1057,18 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
           message: classified.normalized,
           reauthenticated,
         };
+      }
+
+      if (authErr && !authOptions._retriedOnAuth) {
+        const ok = await ensureLoggedIn(true);
+        if (ok) {
+          return checkSingleId(page, playerId, amount, {
+            ...authOptions,
+            _retriedOnAuth: true,
+            _reauthenticated: reauthenticated,
+          });
+        }
+        return authFail(`1win returned HTTP ${authErr.status} (${authErr.message || 'Unauthorized'}).`);
       }
 
       await page.waitForTimeout(250);

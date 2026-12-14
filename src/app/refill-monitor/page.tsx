@@ -642,7 +642,10 @@ export default function RefillMonitorPage() {
       if (cancelled) return;
       const snap = snapshotRef.current;
       const isActiveLocal = Boolean(snap?.running || snap?.checkingNow);
-      const baseDelay = isActiveLocal ? 2500 : snap?.cloudEnabled ? 10000 : 15000;
+      const cloudPollMs = snap?.config?.intervalSeconds
+        ? Math.min(10000, Math.max(3000, Math.round((snap.config.intervalSeconds * 1000) / 2)))
+        : 5000;
+      const baseDelay = isActiveLocal ? 2500 : snap?.cloudEnabled ? cloudPollMs : 15000;
       const backoffDelay =
         consecutiveErrorsRef.current > 0
           ? Math.min(30000, baseDelay * Math.pow(2, Math.min(2, consecutiveErrorsRef.current)))
@@ -1137,9 +1140,14 @@ export default function RefillMonitorPage() {
         });
       } else {
         applySnapshot(data);
+        if (data.config.ids.length > 0) {
+          setIdsText(data.config.ids.join('\n'));
+        }
+        setAmountInput(String(data.config.amount));
+        setIntervalInput(String(data.config.intervalSeconds));
         setFeedback({
           type: 'success',
-          text: `Saved ${ids.length} player ID(s), amount ${amount} NPR, every ${intervalSeconds}s.`,
+          text: `Saved ${data.config.ids.length} player ID(s), amount ${data.config.amount} NPR, every ${data.config.intervalSeconds}s.`,
         });
       }
     } catch (err) {
@@ -1269,6 +1277,11 @@ export default function RefillMonitorPage() {
         });
       } else {
         applySnapshot(data);
+        if (data.config.ids.length > 0) {
+          setIdsText(data.config.ids.join('\n'));
+        }
+        setAmountInput(String(data.config.amount));
+        setIntervalInput(String(data.config.intervalSeconds));
         setFeedback({
           type: 'success',
           text: 'Monitoring started. Running continuously until you click Stop.',
@@ -1483,7 +1496,9 @@ export default function RefillMonitorPage() {
               variant={cloudEnabled ? 'default' : 'outline'}
               className={cloudEnabled ? 'bg-emerald-600 text-white border-transparent' : ''}
             >
-              {cloudEnabled ? 'Cloud Cron: Active' : 'Cloud Cron: Paused'}
+              {cloudEnabled
+                ? `Cloud Cron: Active (${snapshot?.config.intervalSeconds ?? 20}s)`
+                : 'Cloud Cron: Paused'}
             </Badge>
             {isSupported && (
               <>
@@ -1849,7 +1864,14 @@ export default function RefillMonitorPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Interval (sec, min 10)</label>
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-xs font-medium text-muted-foreground">Interval (sec, min 10)</label>
+                    {snapshot?.config?.intervalSeconds !== undefined && (
+                      <span className="text-[11px] text-muted-foreground">
+                        Synced: {snapshot.config.intervalSeconds}s
+                      </span>
+                    )}
+                  </div>
                   <Input
                     type="number"
                     min={10}

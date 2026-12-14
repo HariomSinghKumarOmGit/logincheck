@@ -424,6 +424,22 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
     };
   }
 
+  // On local desktop, sync config from Postgres if available so local and cloud stay aligned
+  if (cloud?.config) {
+    const changed =
+      cloud.config.amount !== state.config.amount ||
+      cloud.config.intervalSeconds !== state.config.intervalSeconds ||
+      cloud.config.ids.join(',') !== state.config.ids.join(',');
+    if (changed) {
+      state.config = {
+        ids: [...cloud.config.ids],
+        amount: cloud.config.amount,
+        intervalSeconds: cloud.config.intervalSeconds,
+      };
+      saveLocalConfig(state.config);
+    }
+  }
+
   // On local desktop, prefer live in-memory loop state when active, falling back to cloud logs if empty
   const useLocalLogs = state.logs.length > 0 || !cloud;
   const hasSavedCreds = Boolean(cloud?.hasCloudCredentials || state.localCredentials);
@@ -483,9 +499,11 @@ export async function updateMonitorConfig(
   const nextInterval =
     typeof partial.intervalSeconds === 'number' &&
     Number.isFinite(partial.intervalSeconds) &&
-    partial.intervalSeconds >= 10
-      ? Math.round(partial.intervalSeconds)
+    partial.intervalSeconds > 0
+      ? Math.max(10, Math.round(partial.intervalSeconds))
       : state.config.intervalSeconds;
+
+  const intervalChanged = nextInterval !== state.config.intervalSeconds;
 
   state.config = {
     ids: nextIds,
@@ -503,6 +521,21 @@ export async function updateMonitorConfig(
     }).catch((err) => {
       console.error('[RefillMonitor] Failed to sync config to DB:', err);
     });
+  }
+
+  // If local loop is waiting between cycles and the interval changed, reschedule immediately
+  if (intervalChanged && state.running && !state.checkingNow && state.timer) {
+    clearTimeout(state.timer);
+    const lastCycleMs = state.lastCycleAt ? new Date(state.lastCycleAt).getTime() : Date.now();
+    const elapsedMs = Math.max(0, Date.now() - lastCycleMs);
+    const delayMs = Math.max(1_000, nextInterval * 1000 - elapsedMs);
+    state.nextCycleAt = new Date(Date.now() + delayMs).toISOString();
+    state.timer = setTimeout(() => {
+      void runCycle();
+    }, delayMs);
+    if (isDatabaseConfigured()) {
+      await updateCloudRefillRunMeta({ nextCycleAt: state.nextCycleAt }).catch(() => {});
+    }
   }
 
   return state.config;
@@ -1020,6 +1053,18 @@ async function runCycle(): Promise<void> {
     }
   }
 
+  if (isDatabaseConfigured()) {
+    const cloud = await getCloudRefillState().catch(() => null);
+    if (cloud?.config) {
+      state.config = {
+        ids: [...cloud.config.ids],
+        amount: cloud.config.amount,
+        intervalSeconds: cloud.config.intervalSeconds,
+      };
+      saveLocalConfig(state.config);
+    }
+  }
+
   const ids = state.config.ids;
   if (ids.length === 0) {
     state.running = false;
@@ -1155,7 +1200,7 @@ async function runCycle(): Promise<void> {
 
     if (state.running) {
       const cycleDurationMs = Date.now() - cycleStartMs;
-      const delayMs = Math.max(5_000, state.config.intervalSeconds * 1000 - cycleDurationMs);
+      const delayMs = Math.max(1_000, state.config.intervalSeconds * 1000 - cycleDurationMs);
       state.nextCycleAt = new Date(Date.now() + delayMs).toISOString();
       state.timer = setTimeout(() => {
         void runCycle();
