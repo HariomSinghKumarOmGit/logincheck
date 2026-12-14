@@ -174,7 +174,7 @@ function loadSavedConfig(): MonitorConfig {
         ids: Array.isArray(raw.ids) ? raw.ids.map(String).filter(Boolean) : ['22187128', '2338464'],
         amount: typeof raw.amount === 'number' && raw.amount > 0 ? raw.amount : 1000,
         intervalSeconds:
-          typeof raw.intervalSeconds === 'number' && raw.intervalSeconds >= 10 ? raw.intervalSeconds : 20,
+          typeof raw.intervalSeconds === 'number' && raw.intervalSeconds >= 5 ? raw.intervalSeconds : 20,
       };
     }
   } catch {
@@ -500,7 +500,7 @@ export async function updateMonitorConfig(
     typeof partial.intervalSeconds === 'number' &&
     Number.isFinite(partial.intervalSeconds) &&
     partial.intervalSeconds > 0
-      ? Math.max(10, Math.round(partial.intervalSeconds))
+      ? Math.max(5, Math.round(partial.intervalSeconds))
       : state.config.intervalSeconds;
 
   const intervalChanged = nextInterval !== state.config.intervalSeconds;
@@ -528,7 +528,7 @@ export async function updateMonitorConfig(
     clearTimeout(state.timer);
     const lastCycleMs = state.lastCycleAt ? new Date(state.lastCycleAt).getTime() : Date.now();
     const elapsedMs = Math.max(0, Date.now() - lastCycleMs);
-    const delayMs = Math.max(1_000, nextInterval * 1000 - elapsedMs);
+    const delayMs = Math.max(500, nextInterval * 1000 - elapsedMs);
     state.nextCycleAt = new Date(Date.now() + delayMs).toISOString();
     state.timer = setTimeout(() => {
       void runCycle();
@@ -1200,7 +1200,7 @@ async function runCycle(): Promise<void> {
 
     if (state.running) {
       const cycleDurationMs = Date.now() - cycleStartMs;
-      const delayMs = Math.max(1_000, state.config.intervalSeconds * 1000 - cycleDurationMs);
+      const delayMs = Math.max(500, state.config.intervalSeconds * 1000 - cycleDurationMs);
       state.nextCycleAt = new Date(Date.now() + delayMs).toISOString();
       state.timer = setTimeout(() => {
         void runCycle();

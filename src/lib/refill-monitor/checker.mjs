@@ -34,8 +34,13 @@ export async function gotoWithRetry(page, url) {
 export async function dismissModalIfOpen(page) {
   const cancelBtn = page.locator('button:has-text("Cancel")').first();
   if (await cancelBtn.isVisible().catch(() => false)) {
-    await cancelBtn.click().catch(() => {});
-    await page.waitForTimeout(250);
+    const clicked = await cancelBtn
+      .click({ timeout: 800 })
+      .then(() => true)
+      .catch(() => false);
+    if (clicked) {
+      await page.waitForTimeout(150);
+    }
   }
 }
 
@@ -739,12 +744,12 @@ export async function attemptCredentialLogin(page, loginId, password) {
 
   const apiTracker = attachApiResponseTracker(page);
   try {
-    await userInput.click().catch(() => {});
-    await userInput.fill('');
-    await userInput.fill(cleanId);
-    await passInput.click().catch(() => {});
-    await passInput.fill('');
-    await passInput.fill(password);
+    await userInput.click({ timeout: 3000 }).catch(() => {});
+    await userInput.fill('', { timeout: 5000 });
+    await userInput.fill(cleanId, { timeout: 5000 });
+    await passInput.click({ timeout: 3000 }).catch(() => {});
+    await passInput.fill('', { timeout: 5000 });
+    await passInput.fill(password, { timeout: 5000 });
 
     const submitBtn = page
       .locator(
@@ -756,7 +761,7 @@ export async function attemptCredentialLogin(page, loginId, password) {
     await beginToastCapture(page).catch(() => {});
     apiTracker.reset();
     const submittedAt = Date.now();
-    await submitBtn.click();
+    await submitBtn.click({ timeout: 5000 });
 
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
@@ -994,8 +999,8 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
       }
     }
 
-    await idInput.fill('');
-    await idInput.fill(playerId);
+    await idInput.fill('', { timeout: 5000 });
+    await idInput.fill(playerId, { timeout: 5000 });
 
     const amountInput = page
       .locator('input[placeholder^="min 150"], input[placeholder*="min" i], input[type="number"]')
@@ -1006,7 +1011,7 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     apiTracker.reset();
 
     const searchBtn = page.locator('button:has-text("Search")').first();
-    await searchBtn.click();
+    await searchBtn.click({ timeout: 5000 });
 
     // Give the Search request / UI state a brief moment to update so stale amountInput from a prior ID isn't mistaken as resolved
     await page.waitForTimeout(wasAmountVisible ? 450 : 200);
@@ -1078,8 +1083,8 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
       await amountInput.waitFor({ state: 'visible', timeout: 3000 });
     }
 
-    await amountInput.fill('');
-    await amountInput.fill(String(amount));
+    await amountInput.fill('', { timeout: 5000 });
+    await amountInput.fill(String(amount), { timeout: 5000 });
     await page.waitForTimeout(250);
 
     const replenishBtn = page.locator('button:has-text("Replenish")').first();
@@ -1124,7 +1129,7 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
 
     await beginToastCapture(page);
     apiTracker.reset();
-    await replenishBtn.click();
+    await replenishBtn.click({ timeout: 5000 });
 
     const confirmBtn = page.locator('button:has-text("Confirm")').first();
     let confirmVisible = false;
@@ -1182,7 +1187,7 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     // This completely eliminates false misses when a toast from the previous ID is still visible!
     await beginToastCapture(page);
     apiTracker.reset();
-    await confirmBtn.click();
+    await confirmBtn.click({ timeout: 5000 });
 
     let detectedMessage = null;
     let apiFallbackMessage = null;
@@ -1232,8 +1237,6 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
         apiFallbackMessage ||
         (await readInlineFormError(page).catch(() => null));
     }
-
-    await dismissModalIfOpen(page);
 
     if (!detectedMessage) {
       if (apiTracker.hadOkMutation()) {

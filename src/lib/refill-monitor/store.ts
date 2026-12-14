@@ -139,7 +139,7 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
         ids,
         amount: typeof row?.amount === 'number' && row.amount > 0 ? row.amount : DEFAULT_CONFIG.amount,
         intervalSeconds:
-          typeof row?.interval_seconds === 'number' && row.interval_seconds >= 10
+          typeof row?.interval_seconds === 'number' && row.interval_seconds >= 5
             ? row.interval_seconds
             : DEFAULT_CONFIG.intervalSeconds,
       },

@@ -427,13 +427,13 @@ function resolveMonitorConfig(dbRow, localFileConfig) {
   const inputInterval = Number(process.env.INPUT_INTERVAL_SECONDS);
   const envInterval = Number(process.env.LOOP_INTERVAL_SECONDS);
   const intervalSeconds =
-    Number.isFinite(inputInterval) && inputInterval >= 10
+    Number.isFinite(inputInterval) && inputInterval >= 5
       ? Math.round(inputInterval)
-      : typeof dbRow?.interval_seconds === 'number' && dbRow.interval_seconds >= 10
+      : typeof dbRow?.interval_seconds === 'number' && dbRow.interval_seconds >= 5
         ? Math.round(dbRow.interval_seconds)
-        : Number.isFinite(envInterval) && envInterval >= 10
+        : Number.isFinite(envInterval) && envInterval >= 5
           ? Math.round(envInterval)
-          : typeof localFileConfig.intervalSeconds === 'number' && localFileConfig.intervalSeconds >= 10
+          : typeof localFileConfig.intervalSeconds === 'number' && localFileConfig.intervalSeconds >= 5
             ? Math.round(localFileConfig.intervalSeconds)
             : 20;
 
@@ -1060,7 +1060,7 @@ async function main() {
         }
 
         const cycleDurationMs = Date.now() - cycleStartMs;
-        let waitMs = Math.max(1_000, intervalSeconds * 1000 - cycleDurationMs);
+        let waitMs = Math.max(500, intervalSeconds * 1000 - cycleDurationMs);
 
         await safeQuery(
           pool,

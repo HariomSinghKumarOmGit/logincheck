@@ -643,7 +643,7 @@ export default function RefillMonitorPage() {
       const snap = snapshotRef.current;
       const isActiveLocal = Boolean(snap?.running || snap?.checkingNow);
       const cloudPollMs = snap?.config?.intervalSeconds
-        ? Math.min(10000, Math.max(3000, Math.round((snap.config.intervalSeconds * 1000) / 2)))
+        ? Math.min(10000, Math.max(2000, Math.round((snap.config.intervalSeconds * 1000) / 2)))
         : 5000;
       const baseDelay = isActiveLocal ? 2500 : snap?.cloudEnabled ? cloudPollMs : 15000;
       const backoffDelay =
@@ -1121,7 +1121,7 @@ export default function RefillMonitorPage() {
     try {
       const ids = parseIdsInput(idsText);
       const amount = Number(amountInput) || 1000;
-      const intervalSeconds = Math.max(10, Number(intervalInput) || 20);
+      const intervalSeconds = Math.max(5, Number(intervalInput) || 20);
       const res = await fetch('/api/refill-monitor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1256,7 +1256,7 @@ export default function RefillMonitorPage() {
 
       const ids = parseIdsInput(idsText);
       const amount = Number(amountInput) || 1000;
-      const intervalSeconds = Math.max(10, Number(intervalInput) || 20);
+      const intervalSeconds = Math.max(5, Number(intervalInput) || 20);
 
       const res = await fetch('/api/refill-monitor', {
         method: 'POST',
@@ -1865,7 +1865,7 @@ export default function RefillMonitorPage() {
                 </div>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-1">
-                    <label className="text-xs font-medium text-muted-foreground">Interval (sec, min 10)</label>
+                    <label className="text-xs font-medium text-muted-foreground">Interval (sec, min 5)</label>
                     {snapshot?.config?.intervalSeconds !== undefined && (
                       <span className="text-[11px] text-muted-foreground">
                         Synced: {snapshot.config.intervalSeconds}s
@@ -1874,7 +1874,7 @@ export default function RefillMonitorPage() {
                   </div>
                   <Input
                     type="number"
-                    min={10}
+                    min={5}
                     value={intervalInput}
                     onChange={(e) => setIntervalInput(e.target.value)}
                   />

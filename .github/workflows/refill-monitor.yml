@@ -16,7 +16,7 @@ on:
         required: false
         type: string
       interval_seconds:
-        description: 'Optional interval override (seconds, min 10)'
+        description: 'Optional interval override (seconds, min 5)'
         required: false
         type: string
       force_run:
