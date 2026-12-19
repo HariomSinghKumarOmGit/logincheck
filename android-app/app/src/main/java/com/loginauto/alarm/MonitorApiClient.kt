@@ -26,6 +26,14 @@ data class CheckLogItem(
     val timestamp: String
 )
 
+data class LatestAlertData(
+    val alertId: String,
+    val playerId: String,
+    val amount: Int,
+    val message: String,
+    val timestamp: String
+)
+
 data class MonitorSnapshotData(
     val dbConfigured: Boolean,
     val cloudEnabled: Boolean,
@@ -41,6 +49,7 @@ data class MonitorSnapshotData(
     val alertCount: Int,
     val lastCycleAt: String?,
     val lastError: String?,
+    val latestAlert: LatestAlertData?,
     val config: MonitorConfigData,
     val logs: List<CheckLogItem>
 )
@@ -222,6 +231,22 @@ object MonitorApiClient {
         fun optNullableString(key: String): String? =
             if (json.isNull(key)) null else json.optString(key, "").ifBlank { null }
 
+        val latestAlertObj = json.optJSONObject("latestAlert")
+        val latestAlert = latestAlertObj?.let { obj ->
+            val alertId = obj.optString("alertId", "").trim()
+            if (alertId.isBlank()) {
+                null
+            } else {
+                LatestAlertData(
+                    alertId = alertId,
+                    playerId = obj.optString("playerId", "").trim(),
+                    amount = obj.optInt("amount", config.amount),
+                    message = obj.optString("message", "").trim(),
+                    timestamp = obj.optString("timestamp", "").trim()
+                )
+            }
+        }
+
         return MonitorSnapshotData(
             dbConfigured = json.optBoolean("dbConfigured", true),
             cloudEnabled = json.optBoolean("cloudEnabled", true),
@@ -237,9 +262,32 @@ object MonitorApiClient {
             alertCount = json.optInt("alertCount", 0),
             lastCycleAt = optNullableString("lastCycleAt"),
             lastError = optNullableString("lastError"),
+            latestAlert = latestAlert,
             config = config,
             logs = logsList
         )
+    }
+
+    /** Parses an ISO-8601 UTC timestamp to epoch millis, falling back to current time. */
+    fun parseIsoMillis(iso: String?): Long {
+        if (iso.isNullOrBlank()) return System.currentTimeMillis()
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+            "yyyy-MM-dd'T'HH:mm:ssX"
+        )
+        for (p in patterns) {
+            try {
+                val sdf = SimpleDateFormat(p, Locale.US)
+                if (p.endsWith("'Z'")) sdf.timeZone = TimeZone.getTimeZone("UTC")
+                val parsed = sdf.parse(iso)
+                if (parsed != null) return parsed.time
+            } catch (_: Throwable) {
+                // Try next pattern
+            }
+        }
+        return System.currentTimeMillis()
     }
 
     /** Formats an ISO-8601 UTC timestamp to local hh:mm:ss a (safe on API 24+). */

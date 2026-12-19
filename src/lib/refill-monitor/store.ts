@@ -453,6 +453,9 @@ export async function dispatchRefillAlertNotifications(alert: StoredRefillAlert)
             message: body,
             type: 'ACTIVE',
             url: '/refill-monitor',
+            alertId: alert.alertId,
+            playerId: alert.playerId,
+            amount: alert.amount,
           })
         ),
     ]);

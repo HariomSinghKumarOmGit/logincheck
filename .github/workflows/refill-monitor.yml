@@ -1,6 +1,13 @@
 name: 1win Refill Monitor Cron
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/refill-monitor-ci.mjs'
+      - 'src/lib/refill-monitor/**'
+      - 'src/lib/notifications/fcm.mjs'
+      - '.github/workflows/refill-monitor.yml'
   schedule:
     # Watchdog fallback every 15 minutes in case a continuous run stops or crashes unexpectedly;
     # each run loops continuously for 5 hours (18000s) and self-chains seamlessly.
@@ -103,13 +110,55 @@ jobs:
                   active = [r for r in others if is_recent_active(r)]
                   pending_dispatch = [
                       r for r in others
-                      if r.get("event") == "workflow_dispatch"
+                      if r.get("event") in {"workflow_dispatch", "push"}
                       and r.get("status") in {"queued", "waiting", "pending", "requested"}
                   ]
                   if active or pending_dispatch:
                       print("Another refill-monitor run is already active or queued; watchdog standing down.")
                       write_output(False)
                       raise SystemExit(0)
+                  write_output(True)
+                  raise SystemExit(0)
+
+              if event == "push":
+                  newer = [
+                      r for r in others
+                      if int(r.get("id") or 0) > current_run_id
+                      and r.get("event") in {"push", "workflow_dispatch"}
+                      and r.get("status") in {"in_progress", "queued", "waiting", "pending", "requested"}
+                  ]
+                  if newer:
+                      print(f"Newer run #{newer[0].get('run_number')} already exists; standing down so latest commit runs.")
+                      write_output(False)
+                      raise SystemExit(0)
+
+                  stale = [
+                      r for r in others
+                      if int(r.get("id") or 0) < current_run_id
+                      and (is_recent_active(r) or r.get("status") in {"queued", "waiting", "pending", "requested"})
+                  ]
+                  for r in stale:
+                      rid = r.get("id")
+                      cancel_url = f"https://api.github.com/repos/{repo}/actions/runs/{rid}/cancel"
+                      try:
+                          req = urllib.request.Request(cancel_url, headers=headers, method="POST")
+                          with urllib.request.urlopen(req, timeout=10) as resp:
+                              print(f"Cancelled stale run #{r.get('run_number')} ({str(r.get('head_sha') or '')[:7]}) -> HTTP {resp.status}")
+                      except Exception as exc:
+                          print(f"Cancel warning for run #{r.get('run_number')}: {exc}")
+
+                  for _ in range(18):
+                      runs = fetch_runs()
+                      others = [r for r in runs if r and int(r.get("id") or 0) != current_run_id]
+                      older_active = [
+                          r for r in others
+                          if int(r.get("id") or 0) < current_run_id and is_recent_active(r)
+                      ]
+                      if not older_active:
+                          break
+                      print(f"Waiting for stale run #{older_active[0].get('run_number')} to finish closing...")
+                      time.sleep(5)
+
                   write_output(True)
                   raise SystemExit(0)
 

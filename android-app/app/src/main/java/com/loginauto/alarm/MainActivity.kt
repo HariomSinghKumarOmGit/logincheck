@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var activeFilter: LogFilter = LogFilter.ALL
     private var isBusy: Boolean = false
     private var configFieldsInitialized: Boolean = false
+    private var apiAlertInitialized: Boolean = false
     private var fcmConnected: Boolean = false
     private var previewingSoundId: String? = null
     private var updatingPermSwitches: Boolean = false
@@ -603,7 +604,53 @@ class MainActivity : AppCompatActivity() {
             configFieldsInitialized = true
         }
 
+        handleIncomingApiAlert(s.latestAlert)
+        refreshLastAlertText()
         renderFilteredLogs()
+    }
+
+    private fun handleIncomingApiAlert(latest: LatestAlertData?) {
+        if (latest == null || latest.alertId.isBlank()) {
+            apiAlertInitialized = true
+            return
+        }
+        val prevSeenId = AlarmPrefs.getLastSeenApiAlertId(this)
+        if (!apiAlertInitialized) {
+            // Establish baseline on first poll so opening the app doesn't re-ring an old alert
+            apiAlertInitialized = true
+            if (prevSeenId != latest.alertId) {
+                AlarmPrefs.setLastSeenApiAlertId(this, latest.alertId)
+            }
+            return
+        }
+        if (latest.alertId != prevSeenId) {
+            AlarmPrefs.setLastSeenApiAlertId(this, latest.alertId)
+            val payload = AlarmPayload(
+                alertId = latest.alertId,
+                title = formatRefillAlertTitle(latest.playerId, latest.message),
+                body = "Amount: ${latest.amount} NPR — \"${latest.message}\"",
+                playerId = latest.playerId,
+                amount = latest.amount.toString(),
+                message = latest.message,
+                timestampMs = MonitorApiClient.parseIsoMillis(latest.timestamp)
+            )
+            // Deduplicates automatically if FCM already triggered the same alertId
+            AlarmForegroundService.startAlarm(this, payload, allowDuplicate = false)
+        }
+    }
+
+    private fun formatRefillAlertTitle(playerId: String, message: String): String {
+        val lower = message.lowercase(Locale.US)
+        val isLowCash = lower.contains("insufficient") ||
+            lower.contains("not enough") ||
+            lower.contains("low balance") ||
+            lower.contains("less cash") ||
+            lower.contains("available balance")
+        return if (isLowCash) {
+            "Low Profile Cash (Ready) — ID $playerId"
+        } else {
+            "Cash Limit Exceeded — ID $playerId"
+        }
     }
 
     private fun syncConfigFields(s: MonitorSnapshotData) {

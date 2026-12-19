@@ -170,7 +170,43 @@ async function sendAlerts(pool, alert) {
   const title = formatAlertTitle(alert);
   const body = `Amount: ${alert.amount} NPR — "${alert.message}"`;
 
-  // 1. Web Push (if VAPID keys + DB configured)
+  const tasks = [];
+
+  // 1. Native Android Alarm via Firebase Cloud Messaging (dispatched first / in parallel)
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    tasks.push(
+      (async () => {
+        try {
+          const fcmRes = await sendFcmAlarmPush({
+            title,
+            body,
+            alertId: String(alert.alertId || Date.now()),
+            playerId: String(alert.playerId || ''),
+            amount: String(alert.amount ?? ''),
+            message: String(alert.message || ''),
+            url: '/refill-monitor',
+            timestamp: Date.now(),
+          });
+          if (fcmRes.skipped) {
+            console.warn(`[CI] FCM Alarm skipped: ${fcmRes.reason}`);
+          } else {
+            console.log(
+              `[CI] FCM Alarm dispatched: sent=${fcmRes.sent} failed=${fcmRes.failed} topic=${fcmRes.topic ?? 'none'} tokens=${fcmRes.tokenCount ?? 0}`
+            );
+            if (fcmRes.errors?.length) {
+              console.error('[CI] FCM Alarm errors:', fcmRes.errors.join(' | '));
+            }
+          }
+        } catch (err) {
+          console.error('[CI] FCM Alarm dispatch failed:', err);
+        }
+      })()
+    );
+  } else {
+    console.warn('[CI] FCM Alarm skipped: FIREBASE_SERVICE_ACCOUNT_JSON not set.');
+  }
+
+  // 2. Web Push (if VAPID keys + DB configured)
   const vapidPublic = (
     process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
     process.env.VAPID_PUBLIC_KEY ||
@@ -184,102 +220,82 @@ async function sendAlerts(pool, alert) {
   } else if (!vapidPublic || !vapidPrivate) {
     console.warn('[CI] Web Push skipped: NEXT_PUBLIC_VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY not set.');
   } else {
-    try {
-      setVapidDetails(vapidSubject, vapidPublic, vapidPrivate);
-      const { rows: subs } = await pool.query(
-        `select id, endpoint, p256dh, auth from public.push_subscriptions where enabled = true`
-      );
-      if (subs.length === 0) {
-        console.warn('[CI] Web Push skipped: 0 enabled subscriptions in push_subscriptions.');
-      } else {
-        const payload = JSON.stringify({
-          title,
-          body,
-          tag: `refill-alert-${alert.alertId}`,
-          url: '/refill-monitor',
-          type: 'ACTIVE',
-          timestamp: Date.now(),
-        });
-        let sent = 0;
-        let failed = 0;
-        const expiredIds = [];
-        await Promise.allSettled(
-          subs.map(async (sub) => {
-            try {
-              await sendNotification(
-                { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-                payload,
-                { TTL: 3600, urgency: 'high' }
-              );
-              sent += 1;
-            } catch (err) {
-              const code = err && typeof err === 'object' ? err.statusCode : undefined;
-              if (code === 404 || code === 410) {
-                expiredIds.push(sub.id);
-              } else {
-                failed += 1;
-                const msg = err instanceof Error ? err.message : String(err);
-                console.error(`[CI] Web Push send error (status=${code ?? 'unknown'}): ${msg}`);
-              }
+    tasks.push(
+      (async () => {
+        try {
+          setVapidDetails(vapidSubject, vapidPublic, vapidPrivate);
+          const { rows: subs } = await pool.query(
+            `select id, endpoint, p256dh, auth from public.push_subscriptions where enabled = true`
+          );
+          if (subs.length === 0) {
+            console.warn('[CI] Web Push skipped: 0 enabled subscriptions in push_subscriptions.');
+          } else {
+            const payload = JSON.stringify({
+              title,
+              body,
+              tag: `refill-alert-${alert.alertId}`,
+              url: '/refill-monitor',
+              type: 'ACTIVE',
+              timestamp: Date.now(),
+            });
+            let sent = 0;
+            let failed = 0;
+            const expiredIds = [];
+            await Promise.allSettled(
+              subs.map(async (sub) => {
+                try {
+                  await sendNotification(
+                    { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+                    payload,
+                    { TTL: 3600, urgency: 'high' }
+                  );
+                  sent += 1;
+                } catch (err) {
+                  const code = err && typeof err === 'object' ? err.statusCode : undefined;
+                  if (code === 404 || code === 410) {
+                    expiredIds.push(sub.id);
+                  } else {
+                    failed += 1;
+                    const msg = err instanceof Error ? err.message : String(err);
+                    console.error(`[CI] Web Push send error (status=${code ?? 'unknown'}): ${msg}`);
+                  }
+                }
+              })
+            );
+            if (expiredIds.length > 0) {
+              await pool.query(`delete from public.push_subscriptions where id = any($1::uuid[])`, [
+                expiredIds,
+              ]);
             }
-          })
-        );
-        if (expiredIds.length > 0) {
-          await pool.query(`delete from public.push_subscriptions where id = any($1::uuid[])`, [
-            expiredIds,
-          ]);
+            console.log(
+              `[CI] Web Push dispatched: sent=${sent} failed=${failed} pruned=${expiredIds.length}`
+            );
+          }
+        } catch (err) {
+          console.error('[CI] Web Push dispatch failed:', err);
         }
-        console.log(
-          `[CI] Web Push dispatched: sent=${sent} failed=${failed} pruned=${expiredIds.length}`
-        );
-      }
-    } catch (err) {
-      console.error('[CI] Web Push dispatch failed:', err);
-    }
-  }
-
-  // 2. Native Android Alarm via Firebase Cloud Messaging (optional)
-  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    try {
-      const fcmRes = await sendFcmAlarmPush({
-        title,
-        body,
-        alertId: String(alert.alertId || Date.now()),
-        playerId: String(alert.playerId || ''),
-        amount: String(alert.amount ?? ''),
-        message: String(alert.message || ''),
-        url: '/refill-monitor',
-        timestamp: Date.now(),
-      });
-      if (fcmRes.skipped) {
-        console.warn(`[CI] FCM Alarm skipped: ${fcmRes.reason}`);
-      } else {
-        console.log(
-          `[CI] FCM Alarm dispatched: sent=${fcmRes.sent} failed=${fcmRes.failed} topic=${fcmRes.topic ?? 'none'} tokens=${fcmRes.tokenCount ?? 0}`
-        );
-        if (fcmRes.errors?.length) {
-          console.error('[CI] FCM Alarm errors:', fcmRes.errors.join(' | '));
-        }
-      }
-    } catch (err) {
-      console.error('[CI] FCM Alarm dispatch failed:', err);
-    }
+      })()
+    );
   }
 
   // 3. Telegram (optional)
   const tgToken = process.env.TELEGRAM_BOT_TOKEN;
   const tgChatId = process.env.TELEGRAM_DEFAULT_CHAT_ID;
   if (tgToken && tgChatId) {
-    await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: tgChatId,
-        text: `*${title}*\n${body}`,
-        parse_mode: 'Markdown',
-      }),
-    }).catch(() => {});
+    tasks.push(
+      fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: tgChatId,
+          text: `*${title}*\n${body}`,
+          parse_mode: 'Markdown',
+        }),
+      }).catch(() => {})
+    );
   }
+
+  await Promise.allSettled(tasks);
 }
 
 function appendStepSummary(markdown) {
@@ -380,7 +396,7 @@ async function triggerNextWorkflowRun(loopDurationSeconds) {
             (run) =>
               run &&
               Number(run.id) !== currentRunId &&
-              run.event === 'workflow_dispatch' &&
+              ['workflow_dispatch', 'push'].includes(String(run.event)) &&
               ['queued', 'waiting', 'pending', 'requested'].includes(String(run.status))
           )
         : false;
@@ -1022,7 +1038,18 @@ async function main() {
                 message: result.message,
                 timestamp: new Date().toISOString(),
               };
-              await sendAlerts(pool, latestAlert);
+              await Promise.allSettled([
+                safeQuery(
+                  pool,
+                  `update public.refill_monitor_state
+                   set alert_count = $1,
+                       latest_alert = $2::jsonb,
+                       updated_at = now()
+                   where id = 1`,
+                  [alertCount, JSON.stringify(latestAlert)]
+                ),
+                sendAlerts(pool, latestAlert),
+              ]);
             }
 
             if (result.outcome === 'AUTH_REQUIRED') {

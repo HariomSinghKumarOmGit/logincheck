@@ -8,6 +8,9 @@ export interface NotificationDispatchContext {
   type: NotificationType;
   accountId?: string;
   url?: string;
+  alertId?: string;
+  playerId?: string;
+  amount?: number | string;
 }
 
 export interface NotificationChannel {
@@ -92,7 +95,9 @@ export class FcmAlarmNotificationChannel implements NotificationChannel {
     await sendFcmAlarmPush({
       title: context.title,
       body: context.message,
-      alertId: `ch-${Date.now()}`,
+      alertId: context.alertId || `ch-${Date.now()}`,
+      playerId: context.playerId || '',
+      amount: context.amount ?? '',
       message: context.message,
       url: context.url ?? '/refill-monitor',
       timestamp: Date.now(),

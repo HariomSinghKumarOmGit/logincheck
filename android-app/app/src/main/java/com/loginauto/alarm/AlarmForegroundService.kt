@@ -68,7 +68,14 @@ class AlarmForegroundService : Service() {
                 } else {
                     0
                 }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+                try {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+                } catch (_: Throwable) {
+                    postFallbackNotification(this, payload)
+                    isRinging = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
 
                 acquireWakeLock()
                 startAlarmSound()

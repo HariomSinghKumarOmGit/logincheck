@@ -183,6 +183,7 @@ export async function sendFcmAlarmPush({
 
   const data = toStringDataMap({
     type: 'REFILL_ALARM',
+    sound: 'default_track',
     title,
     body,
     alertId: alertId || `${Date.now()}`,
@@ -205,7 +206,7 @@ export async function sendFcmAlarmPush({
         data,
         android: {
           priority: 'HIGH',
-          ttl: '300s',
+          ttl: '3600s',
           direct_boot_ok: true,
         },
       };
