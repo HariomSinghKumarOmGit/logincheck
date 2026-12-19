@@ -7,6 +7,9 @@ object AlarmPrefs {
     private const val KEY_TOPIC = "fcm_topic"
     private const val KEY_DASHBOARD_URL = "dashboard_url"
     private const val KEY_VIBRATE = "vibrate_enabled"
+    private const val KEY_ALARM_SOUND = "alarm_sound_id"
+    private const val KEY_CUSTOM_SOUND_URI = "custom_sound_uri"
+    private const val KEY_CUSTOM_SOUND_NAME = "custom_sound_name"
     private const val KEY_FCM_TOKEN = "fcm_token"
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_LAST_ALERT_TIME = "last_alert_time"
@@ -42,6 +45,29 @@ object AlarmPrefs {
 
     fun setVibrateEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_VIBRATE, enabled).apply()
+    }
+
+    fun getAlarmSound(context: Context): AlarmSoundOption {
+        val raw = prefs(context).getString(KEY_ALARM_SOUND, null)
+        return AlarmSoundOption.fromId(raw)
+    }
+
+    fun setAlarmSound(context: Context, option: AlarmSoundOption) {
+        prefs(context).edit().putString(KEY_ALARM_SOUND, option.id).apply()
+    }
+
+    fun getCustomSoundUri(context: Context): String =
+        prefs(context).getString(KEY_CUSTOM_SOUND_URI, "").orEmpty()
+
+    fun getCustomSoundName(context: Context): String =
+        prefs(context).getString(KEY_CUSTOM_SOUND_NAME, "").orEmpty()
+
+    fun setCustomSound(context: Context, uri: String, displayName: String) {
+        prefs(context).edit()
+            .putString(KEY_CUSTOM_SOUND_URI, uri)
+            .putString(KEY_CUSTOM_SOUND_NAME, displayName)
+            .putString(KEY_ALARM_SOUND, AlarmSoundOption.CUSTOM.id)
+            .apply()
     }
 
     fun getFcmToken(context: Context): String =

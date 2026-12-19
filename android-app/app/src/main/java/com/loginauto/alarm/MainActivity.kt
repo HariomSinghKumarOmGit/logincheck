@@ -16,7 +16,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.LayoutInflater
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +28,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.loginauto.alarm.databinding.ActivityMainBinding
+import com.loginauto.alarm.databinding.ItemAlarmSoundBinding
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private enum class LogFilter { ALL, ALERT, ERROR, IGNORED }
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var previewSoundEngine: AlarmSoundEngine
     private val logAdapter = CheckLogAdapter()
     private val pollHandler = Handler(Looper.getMainLooper())
     private val bannerHandler = Handler(Looper.getMainLooper())
@@ -45,6 +49,25 @@ class MainActivity : AppCompatActivity() {
     private var isBusy: Boolean = false
     private var configFieldsInitialized: Boolean = false
     private var fcmConnected: Boolean = false
+    private var previewingSoundId: String? = null
+
+    private val pickCustomAudio = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            // Some providers don't support persistable grants; URI may still work
+        }
+        val name = resolveDisplayName(uri) ?: "Custom audio"
+        AlarmPrefs.setCustomSound(this, uri.toString(), name)
+        renderSoundPicker()
+        showFeedback("Alarm sound set to $name.", isError = false)
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -82,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         AlarmForegroundService.ensureAlarmChannel(this)
+        previewSoundEngine = AlarmSoundEngine(this)
 
         binding.rvCheckLogs.layoutManager = LinearLayoutManager(this)
         binding.rvCheckLogs.adapter = logAdapter
@@ -92,6 +116,7 @@ class MainActivity : AppCompatActivity() {
 
         setupNavigation()
         setupListeners()
+        renderSoundPicker()
         connectFcm()
         refreshLastAlertText()
         refreshPermissionSummary()
@@ -108,12 +133,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         pollHandler.removeCallbacks(pollRunnable)
+        stopSoundPreview()
         super.onPause()
     }
 
     override fun onDestroy() {
         pollHandler.removeCallbacks(pollRunnable)
         bannerHandler.removeCallbacks(hideBannerRunnable)
+        stopSoundPreview()
         super.onDestroy()
     }
 
@@ -308,6 +335,7 @@ class MainActivity : AppCompatActivity() {
 
         // Alarm & Firebase controls (unchanged reliability!)
         binding.btnTestAlarm.setOnClickListener {
+            stopSoundPreview()
             val payload = AlarmPayload(
                 alertId = "test-${System.currentTimeMillis()}",
                 title = "TEST ALARM — Refill Ready",
@@ -321,8 +349,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnStopAlarmMain.setOnClickListener {
+            stopSoundPreview()
             AlarmForegroundService.stopAlarm(this)
             showFeedback("Alarm stopped.", isError = false)
+        }
+
+        binding.btnPickCustomSound.setOnClickListener {
+            stopSoundPreview()
+            pickCustomAudio.launch(arrayOf("audio/*"))
         }
 
         binding.btnResubscribeFcm.setOnClickListener {
@@ -653,6 +687,111 @@ class MainActivity : AppCompatActivity() {
             if (fcmConnected) R.color.accent_emerald_dim else R.color.accent_amber_dim,
             if (fcmConnected) R.color.accent_emerald else R.color.accent_amber_text
         )
+    }
+
+    private fun renderSoundPicker() {
+        val selected = AlarmPrefs.getAlarmSound(this)
+        val customName = AlarmPrefs.getCustomSoundName(this)
+        val customUri = AlarmPrefs.getCustomSoundUri(this)
+
+        val activeLabel = if (selected == AlarmSoundOption.CUSTOM && customName.isNotBlank()) {
+            "Custom: $customName"
+        } else {
+            selected.label
+        }
+        binding.tvSelectedSoundSummary.text =
+            "Active: $activeLabel. Tap a row to select or the play button to preview."
+
+        binding.layoutSoundList.removeAllViews()
+        val inflater = LayoutInflater.from(this)
+        for (option in AlarmSoundOption.entries) {
+            val rowBinding = ItemAlarmSoundBinding.inflate(inflater, binding.layoutSoundList, false)
+            val isSelected = option == selected
+            val isPreviewing = option.id == previewingSoundId
+
+            rowBinding.soundRowRoot.setBackgroundResource(
+                if (isSelected) R.drawable.bg_log_card_alert else R.drawable.bg_log_card
+            )
+            rowBinding.rbSoundSelected.isChecked = isSelected
+            rowBinding.tvSoundTitle.text = option.label
+            rowBinding.tvSoundDesc.text =
+                if (option == AlarmSoundOption.CUSTOM && customName.isNotBlank()) {
+                    "Selected file: $customName"
+                } else {
+                    option.description
+                }
+
+            rowBinding.btnPreviewSound.setIconResource(
+                if (isPreviewing) R.drawable.ic_stop else R.drawable.ic_play
+            )
+            rowBinding.btnPreviewSound.contentDescription =
+                if (isPreviewing) "Stop preview" else "Preview ${option.label}"
+
+            rowBinding.soundRowRoot.setOnClickListener {
+                if (option == AlarmSoundOption.CUSTOM && customUri.isBlank()) {
+                    stopSoundPreview()
+                    pickCustomAudio.launch(arrayOf("audio/*"))
+                    return@setOnClickListener
+                }
+                AlarmPrefs.setAlarmSound(this, option)
+                renderSoundPicker()
+                showFeedback("Alarm sound set to ${option.label}.", isError = false)
+            }
+
+            rowBinding.btnPreviewSound.setOnClickListener {
+                if (isPreviewing) {
+                    stopSoundPreview()
+                } else {
+                    if (option == AlarmSoundOption.CUSTOM && customUri.isBlank()) {
+                        pickCustomAudio.launch(arrayOf("audio/*"))
+                        return@setOnClickListener
+                    }
+                    previewingSoundId = option.id
+                    renderSoundPicker()
+                    previewSoundEngine.playPreview(
+                        option = option,
+                        customUriString = customUri,
+                        durationMs = 3_200L
+                    ) {
+                        runOnUiThread {
+                            if (previewingSoundId == option.id) {
+                                previewingSoundId = null
+                                renderSoundPicker()
+                            }
+                        }
+                    }
+                }
+            }
+
+            binding.layoutSoundList.addView(rowBinding.root)
+        }
+    }
+
+    private fun stopSoundPreview() {
+        if (::previewSoundEngine.isInitialized) {
+            previewSoundEngine.stop()
+        }
+        if (previewingSoundId != null) {
+            previewingSoundId = null
+            if (::binding.isInitialized) {
+                renderSoundPicker()
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun refreshLastAlertText() {

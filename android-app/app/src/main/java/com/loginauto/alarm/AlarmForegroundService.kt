@@ -8,10 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.RingtoneManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -27,7 +23,7 @@ import androidx.core.content.ContextCompat
 
 class AlarmForegroundService : Service() {
 
-    private var mediaPlayer: MediaPlayer? = null
+    private var soundEngine: AlarmSoundEngine? = null
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val autoStopHandler = Handler(Looper.getMainLooper())
@@ -41,6 +37,7 @@ class AlarmForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        soundEngine = AlarmSoundEngine(this)
         ensureAlarmChannel(this)
     }
 
@@ -133,65 +130,14 @@ class AlarmForegroundService : Service() {
         wakeLock = null
     }
 
-    private fun resolveAlarmUri(): Uri? {
-        return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-    }
-
     private fun startAlarmSound() {
-        stopAlarmSound()
-        val uri = resolveAlarmUri() ?: return
-
-        try {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-
-            mediaPlayer = MediaPlayer().apply {
-                setAudioAttributes(attrs)
-                setDataSource(this@AlarmForegroundService, uri)
-                isLooping = true
-                setVolume(1.0f, 1.0f)
-                prepare()
-                start()
-            }
-        } catch (_: Throwable) {
-            // Fallback to notification tone if alarm URI failed
-            try {
-                val fallback = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                if (fallback != null && fallback != uri) {
-                    val attrs = AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                    mediaPlayer = MediaPlayer().apply {
-                        setAudioAttributes(attrs)
-                        setDataSource(this@AlarmForegroundService, fallback)
-                        isLooping = true
-                        setVolume(1.0f, 1.0f)
-                        prepare()
-                        start()
-                    }
-                }
-            } catch (_: Throwable) {
-                // Keep vibrating and showing full-screen alarm even if audio is blocked
-            }
-        }
+        val selected = AlarmPrefs.getAlarmSound(this)
+        val customUri = AlarmPrefs.getCustomSoundUri(this)
+        soundEngine?.playLoop(selected, customUri)
     }
 
     private fun stopAlarmSound() {
-        try {
-            mediaPlayer?.let { mp ->
-                if (mp.isPlaying) mp.stop()
-                mp.reset()
-                mp.release()
-            }
-        } catch (_: Throwable) {
-            // Ignore cleanup exceptions
-        }
-        mediaPlayer = null
+        soundEngine?.stop()
     }
 
     private fun startVibration() {
