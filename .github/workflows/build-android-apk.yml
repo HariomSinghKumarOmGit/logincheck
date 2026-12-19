@@ -32,8 +32,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK (use preinstalled SDK + API 35)
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "sdk.dir=${SDK_DIR}" > android-app/local.properties
+          echo "Using Android SDK at: ${SDK_DIR}"
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_DIR}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -n "${SDKMANAGER}" ]; then
+            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          else
+            echo "::warning::sdkmanager not found; relying on preinstalled SDK components."
+          fi
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
