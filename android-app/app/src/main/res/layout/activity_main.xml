@@ -1150,47 +1150,43 @@
                             android:id="@+id/tvPermSummary"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:lineSpacingExtra="4dp"
-                            android:text="Checking permissions..."
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp" />
+                            android:layout_marginTop="4dp"
+                            android:text="Toggle on any missing permission so alarms always ring."
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnPermNotifications"
-                            style="@style/Widget.Material3.Button.TonalButton"
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/swPermNotifications"
                             android:layout_width="match_parent"
-                            android:layout_height="44dp"
+                            android:layout_height="48dp"
                             android:layout_marginTop="10dp"
-                            android:text="Allow notifications"
-                            app:cornerRadius="10dp" />
+                            android:text="Notifications"
+                            android:textColor="@color/text_primary"
+                            app:trackTint="@color/switch_track_tint" />
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnPermBattery"
-                            style="@style/Widget.Material3.Button.TonalButton"
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/swPermBattery"
                             android:layout_width="match_parent"
-                            android:layout_height="44dp"
-                            android:layout_marginTop="6dp"
-                            android:text="Set battery to unrestricted"
-                            app:cornerRadius="10dp" />
+                            android:layout_height="48dp"
+                            android:text="Battery unrestricted"
+                            android:textColor="@color/text_primary"
+                            app:trackTint="@color/switch_track_tint" />
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnPermFullScreen"
-                            style="@style/Widget.Material3.Button.TonalButton"
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/swPermFullScreen"
                             android:layout_width="match_parent"
-                            android:layout_height="44dp"
-                            android:layout_marginTop="6dp"
-                            android:text="Allow full-screen alarms"
-                            app:cornerRadius="10dp" />
+                            android:layout_height="48dp"
+                            android:text="Full-screen lock-screen alarm"
+                            android:textColor="@color/text_primary"
+                            app:trackTint="@color/switch_track_tint" />
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnPermExactAlarm"
-                            style="@style/Widget.Material3.Button.TonalButton"
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/swPermExactAlarm"
                             android:layout_width="match_parent"
-                            android:layout_height="44dp"
-                            android:layout_marginTop="6dp"
-                            android:text="Allow exact alarms (snooze)"
-                            app:cornerRadius="10dp" />
+                            android:layout_height="48dp"
+                            android:text="Exact alarms (snooze)"
+                            android:textColor="@color/text_primary"
+                            app:trackTint="@color/switch_track_tint" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 

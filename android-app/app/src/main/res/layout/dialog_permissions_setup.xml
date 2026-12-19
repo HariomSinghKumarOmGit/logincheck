@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/surface_dark"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Enable alarm permissions"
+        android:textColor="@color/text_primary"
+        android:textSize="18sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:lineSpacingExtra="2dp"
+        android:text="Turn these on so your phone always wakes up and rings over the lock screen."
+        android:textColor="@color/text_secondary"
+        android:textSize="13sp" />
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/dlgSwNotif"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="14dp"
+        android:text="Notifications"
+        android:textColor="@color/text_primary"
+        app:trackTint="@color/switch_track_tint" />
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/dlgSwBattery"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="Battery unrestricted"
+        android:textColor="@color/text_primary"
+        app:trackTint="@color/switch_track_tint" />
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/dlgSwFullScreen"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="Full-screen lock-screen alarm"
+        android:textColor="@color/text_primary"
+        app:trackTint="@color/switch_track_tint" />
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/dlgSwExactAlarm"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="Exact alarms (for snooze)"
+        android:textColor="@color/text_primary"
+        app:trackTint="@color/switch_track_tint" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dlgBtnLater"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="46dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:text="Later"
+            android:textColor="@color/text_secondary" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dlgBtnEnableNext"
+            android:layout_width="0dp"
+            android:layout_height="46dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/accent_emerald_solid"
+            android:text="Enable next"
+            android:textColor="@color/white"
+            android:textStyle="bold"
+            app:cornerRadius="10dp" />
+    </LinearLayout>
+
+</LinearLayout>

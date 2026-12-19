@@ -22,12 +22,14 @@ import android.view.LayoutInflater
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.loginauto.alarm.databinding.ActivityMainBinding
+import com.loginauto.alarm.databinding.DialogPermissionsSetupBinding
 import com.loginauto.alarm.databinding.ItemAlarmSoundBinding
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,6 +52,10 @@ class MainActivity : AppCompatActivity() {
     private var configFieldsInitialized: Boolean = false
     private var fcmConnected: Boolean = false
     private var previewingSoundId: String? = null
+    private var updatingPermSwitches: Boolean = false
+    private var permPromptShownThisLaunch: Boolean = false
+    private var activePermDialog: AlertDialog? = null
+    private var permDialogBinding: DialogPermissionsSetupBinding? = null
 
     private val pickCustomAudio = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -121,6 +127,7 @@ class MainActivity : AppCompatActivity() {
         refreshLastAlertText()
         refreshPermissionSummary()
         fetchLiveSnapshot(showErrorBanner = true)
+        maybePromptPermissionsUpfront()
     }
 
     override fun onResume() {
@@ -141,6 +148,9 @@ class MainActivity : AppCompatActivity() {
         pollHandler.removeCallbacks(pollRunnable)
         bannerHandler.removeCallbacks(hideBannerRunnable)
         stopSoundPreview()
+        activePermDialog?.dismiss()
+        activePermDialog = null
+        permDialogBinding = null
         super.onDestroy()
     }
 
@@ -374,23 +384,23 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "FCM token copied", Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnPermNotifications.setOnClickListener {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                openAppNotificationSettings()
-            }
+        binding.swPermNotifications.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
+            handleNotificationPermissionToggle()
         }
 
-        binding.btnPermBattery.setOnClickListener {
+        binding.swPermBattery.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
             requestBatteryOptimizationExemption()
         }
 
-        binding.btnPermFullScreen.setOnClickListener {
+        binding.swPermFullScreen.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
             openFullScreenIntentSettings()
         }
 
-        binding.btnPermExactAlarm.setOnClickListener {
+        binding.swPermExactAlarm.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
             openExactAlarmSettings()
         }
 
@@ -804,7 +814,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvLastAlert.text = "Last alarm: $title (${fmt.format(Date(timeMs))})"
     }
 
-    private fun refreshPermissionSummary() {
+    private fun getPermissionStates(): List<Boolean> {
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 this,
@@ -813,32 +823,113 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
-
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val fullScreenOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             nm.canUseFullScreenIntent()
         } else {
             true
         }
-
         val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val exactAlarmOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             am.canScheduleExactAlarms()
         } else {
             true
         }
+        return listOf(notifOk, batteryOk, fullScreenOk, exactAlarmOk)
+    }
 
-        fun status(ok: Boolean) = if (ok) "OK" else "Needed"
-
-        binding.tvPermSummary.text = buildString {
-            appendLine("Notifications: ${status(notifOk)}")
-            appendLine("Battery unrestricted: ${status(batteryOk)}")
-            appendLine("Full-screen alarm: ${status(fullScreenOk)}")
-            append("Exact alarms (snooze): ${status(exactAlarmOk)}")
+    private fun handleNotificationPermissionToggle() {
+        val notifGranted = getPermissionStates()[0]
+        if (!notifGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            openAppNotificationSettings()
         }
+    }
+
+    private fun refreshPermissionSummary() {
+        val (notifOk, batteryOk, fullScreenOk, exactAlarmOk) = getPermissionStates()
+        val grantedCount = listOf(notifOk, batteryOk, fullScreenOk, exactAlarmOk).count { it }
+
+        updatingPermSwitches = true
+        binding.swPermNotifications.isChecked = notifOk
+        binding.swPermBattery.isChecked = batteryOk
+        binding.swPermFullScreen.isChecked = fullScreenOk
+        binding.swPermExactAlarm.isChecked = exactAlarmOk
+
+        binding.tvPermSummary.text = if (grantedCount == 4) {
+            "All 4 alarm permissions are ON. Your phone is ready."
+        } else {
+            "$grantedCount of 4 enabled — toggle on the remaining items below."
+        }
+
+        permDialogBinding?.let { dlg ->
+            dlg.dlgSwNotif.isChecked = notifOk
+            dlg.dlgSwBattery.isChecked = batteryOk
+            dlg.dlgSwFullScreen.isChecked = fullScreenOk
+            dlg.dlgSwExactAlarm.isChecked = exactAlarmOk
+            dlg.dlgBtnEnableNext.text = if (grantedCount == 4) "Done" else "Enable next"
+        }
+        updatingPermSwitches = false
+    }
+
+    private fun maybePromptPermissionsUpfront() {
+        if (permPromptShownThisLaunch) return
+        val states = getPermissionStates()
+        if (states.all { it }) return
+        permPromptShownThisLaunch = true
+
+        val dlgBinding = DialogPermissionsSetupBinding.inflate(layoutInflater)
+        permDialogBinding = dlgBinding
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(dlgBinding.root)
+            .setCancelable(true)
+            .create()
+        activePermDialog = dialog
+
+        refreshPermissionSummary()
+
+        dlgBinding.dlgSwNotif.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
+            handleNotificationPermissionToggle()
+        }
+        dlgBinding.dlgSwBattery.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
+            requestBatteryOptimizationExemption()
+        }
+        dlgBinding.dlgSwFullScreen.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
+            openFullScreenIntentSettings()
+        }
+        dlgBinding.dlgSwExactAlarm.setOnCheckedChangeListener { _, _ ->
+            if (updatingPermSwitches) return@setOnCheckedChangeListener
+            openExactAlarmSettings()
+        }
+
+        dlgBinding.dlgBtnLater.setOnClickListener {
+            dialog.dismiss()
+        }
+
+        dlgBinding.dlgBtnEnableNext.setOnClickListener {
+            val (notifOk, batteryOk, fullScreenOk, exactAlarmOk) = getPermissionStates()
+            when {
+                !notifOk -> handleNotificationPermissionToggle()
+                !batteryOk -> requestBatteryOptimizationExemption()
+                !fullScreenOk -> openFullScreenIntentSettings()
+                !exactAlarmOk -> openExactAlarmSettings()
+                else -> dialog.dismiss()
+            }
+        }
+
+        dialog.setOnDismissListener {
+            activePermDialog = null
+            permDialogBinding = null
+            refreshPermissionSummary()
+        }
+        dialog.show()
     }
 
     private fun openAppNotificationSettings() {
