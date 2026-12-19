@@ -9,19 +9,23 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.loginauto.alarm.databinding.ActivityMainBinding
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -29,16 +33,39 @@ import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class LogFilter { ALL, ALERT, ERROR, IGNORED }
+
     private lateinit var binding: ActivityMainBinding
+    private val logAdapter = CheckLogAdapter()
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val bannerHandler = Handler(Looper.getMainLooper())
+
+    private var currentSnapshot: MonitorSnapshotData? = null
+    private var activeFilter: LogFilter = LogFilter.ALL
+    private var isBusy: Boolean = false
+    private var configFieldsInitialized: Boolean = false
+    private var fcmConnected: Boolean = false
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!isBusy) {
+                fetchLiveSnapshot(showErrorBanner = false)
+            }
+            pollHandler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
+
+    private val hideBannerRunnable = Runnable {
+        binding.layoutFeedbackBanner.visibility = View.GONE
+    }
 
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        Toast.makeText(
-            this,
-            if (granted) "Notifications allowed" else "Notifications denied — alarms won't show",
-            Toast.LENGTH_SHORT
-        ).show()
+        showFeedback(
+            if (granted) "Notifications enabled." else "Notifications denied — alarms cannot show.",
+            isError = !granted
+        )
         refreshPermissionSummary()
     }
 
@@ -47,40 +74,239 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        // Respect system bar / notch safe areas cleanly
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
         AlarmForegroundService.ensureAlarmChannel(this)
+
+        binding.rvCheckLogs.layoutManager = LinearLayoutManager(this)
+        binding.rvCheckLogs.adapter = logAdapter
 
         binding.etDashboardUrl.setText(AlarmPrefs.getDashboardUrl(this))
         binding.etFcmTopic.setText(AlarmPrefs.getTopic(this))
         binding.swVibrate.isChecked = AlarmPrefs.isVibrateEnabled(this)
 
+        setupNavigation()
         setupListeners()
         connectFcm()
         refreshLastAlertText()
         refreshPermissionSummary()
+        fetchLiveSnapshot(showErrorBanner = true)
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionSummary()
         refreshLastAlertText()
+        pollHandler.removeCallbacks(pollRunnable)
+        pollHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        pollHandler.removeCallbacks(pollRunnable)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        pollHandler.removeCallbacks(pollRunnable)
+        bannerHandler.removeCallbacks(hideBannerRunnable)
+        super.onDestroy()
+    }
+
+    private fun setupNavigation() {
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_monitor -> {
+                    showTab(binding.tabMonitor)
+                    true
+                }
+                R.id.nav_account -> {
+                    showTab(binding.tabAccount)
+                    true
+                }
+                R.id.nav_alarm -> {
+                    showTab(binding.tabAlarm)
+                    refreshPermissionSummary()
+                    refreshLastAlertText()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showTab(target: View) {
+        binding.tabMonitor.visibility = if (target === binding.tabMonitor) View.VISIBLE else View.GONE
+        binding.tabAccount.visibility = if (target === binding.tabAccount) View.VISIBLE else View.GONE
+        binding.tabAlarm.visibility = if (target === binding.tabAlarm) View.VISIBLE else View.GONE
     }
 
     private fun setupListeners() {
-        binding.btnResubscribeFcm.setOnClickListener {
-            connectFcm()
+        // Header refresh
+        binding.btnHeaderRefresh.setOnClickListener {
+            fetchLiveSnapshot(showErrorBanner = true)
         }
 
-        binding.btnCopyToken.setOnClickListener {
-            val token = AlarmPrefs.getFcmToken(this)
-            if (token.isBlank()) {
-                Toast.makeText(this, "No FCM token yet — add google-services.json first", Toast.LENGTH_SHORT).show()
+        // Last error quick jump to login tab
+        binding.btnLastErrorRelogin.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_account
+            binding.etLoginId.requestFocus()
+        }
+
+        // Filter chips for live ID check results
+        binding.chipGroupFilter.setOnCheckedStateChangeListener { _, checkedIds ->
+            activeFilter = when (checkedIds.firstOrNull()) {
+                R.id.chipFilterAlert -> LogFilter.ALERT
+                R.id.chipFilterError -> LogFilter.ERROR
+                R.id.chipFilterIgnored -> LogFilter.IGNORED
+                else -> LogFilter.ALL
+            }
+            renderFilteredLogs()
+        }
+
+        // Cloud cron controls
+        binding.btnToggleCloudCron.setOnClickListener {
+            val nextEnabled = !(currentSnapshot?.cloudEnabled ?: true)
+            runApiAction(
+                busyMessage = if (nextEnabled) "Resuming cloud cron..." else "Pausing cloud cron...",
+                call = { url -> MonitorApiClient.setCloudEnabled(url, nextEnabled) },
+                onSuccess = { res ->
+                    val msg = if (nextEnabled) {
+                        if (res.dispatchTriggered == true) {
+                            "Cloud cron resumed. ${res.dispatchMessage.orEmpty()}"
+                        } else {
+                            "Cloud cron enabled."
+                        }
+                    } else {
+                        "Cloud cron paused."
+                    }
+                    showFeedback(msg.trim(), isError = false)
+                }
+            )
+        }
+
+        binding.btnRunCloudNow.setOnClickListener {
+            runApiAction(
+                busyMessage = "Triggering cloud check...",
+                call = { url -> MonitorApiClient.triggerGitHub(url) },
+                onSuccess = { res ->
+                    val triggered = res.dispatchTriggered == true
+                    val msg = res.dispatchMessage ?: if (triggered) "Cloud run triggered." else "Could not trigger cloud run."
+                    showFeedback(msg, isError = !triggered)
+                }
+            )
+        }
+
+        // 1win Login Credentials actions
+        binding.btnSaveAndLogin.setOnClickListener {
+            val loginId = binding.etLoginId.text?.toString()?.trim().orEmpty()
+            val password = binding.etLoginPassword.text?.toString().orEmpty()
+            val hasSaved = currentSnapshot?.hasCloudCredentials == true
+
+            if (!hasSaved && (loginId.isBlank() || password.isBlank())) {
+                showFeedback("Enter both 1win email/login ID and password.", isError = true)
                 return@setOnClickListener
             }
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("FCM Token", token))
-            Toast.makeText(this, "FCM token copied", Toast.LENGTH_SHORT).show()
+
+            runApiAction(
+                busyMessage = "Saving credentials & triggering 1win login...",
+                call = { url -> MonitorApiClient.loginWithCredentials(url, loginId, password) },
+                onSuccess = { res ->
+                    binding.etLoginPassword.setText("")
+                    val msg = when {
+                        res.dispatchTriggered == true ->
+                            "Credentials saved & login triggered. Logs update in ~30–60s."
+                        res.dispatchMessage != null ->
+                            "Credentials saved. ${res.dispatchMessage}"
+                        else ->
+                            "Credentials saved and login requested."
+                    }
+                    showFeedback(msg, isError = res.dispatchTriggered == false)
+                }
+            )
         }
 
+        binding.btnSaveCredsOnly.setOnClickListener {
+            val loginId = binding.etLoginId.text?.toString()?.trim().orEmpty()
+            val password = binding.etLoginPassword.text?.toString().orEmpty()
+            if (loginId.isBlank() || password.isBlank()) {
+                showFeedback("Enter both 1win email/login ID and password first.", isError = true)
+                return@setOnClickListener
+            }
+            runApiAction(
+                busyMessage = "Saving encrypted credentials...",
+                call = { url -> MonitorApiClient.saveCredentials(url, loginId, password) },
+                onSuccess = {
+                    binding.etLoginPassword.setText("")
+                    showFeedback("1win login saved encrypted on server.", isError = false)
+                }
+            )
+        }
+
+        binding.btnClearCreds.setOnClickListener {
+            runApiAction(
+                busyMessage = "Clearing saved credentials...",
+                call = { url -> MonitorApiClient.clearCredentials(url) },
+                onSuccess = {
+                    binding.etLoginId.setText("")
+                    binding.etLoginPassword.setText("")
+                    showFeedback("Stored 1win credentials cleared.", isError = false)
+                }
+            )
+        }
+
+        // Player IDs & settings
+        binding.btnSaveConfig.setOnClickListener {
+            val rawIds = binding.etPlayerIds.text?.toString().orEmpty()
+            val ids = rawIds
+                .split(Regex("[\\n,\\s]+"))
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+            val amount = binding.etAmount.text?.toString()?.toIntOrNull()?.coerceAtLeast(150) ?: 1000
+            val interval = binding.etIntervalSec.text?.toString()?.toIntOrNull()?.coerceAtLeast(5) ?: 20
+
+            runApiAction(
+                busyMessage = "Saving IDs & settings...",
+                call = { url -> MonitorApiClient.updateConfig(url, ids, amount, interval) },
+                onSuccess = { res ->
+                    res.snapshot?.let { syncConfigFields(it) }
+                    showFeedback("Saved ${ids.size} ID(s), $amount NPR, every ${interval}s.", isError = false)
+                }
+            )
+        }
+
+        // Optional session token import toggle
+        binding.btnToggleSessionImport.setOnClickListener {
+            val visible = binding.layoutSessionImport.visibility == View.VISIBLE
+            binding.layoutSessionImport.visibility = if (visible) View.GONE else View.VISIBLE
+            binding.btnToggleSessionImport.text =
+                if (visible) "Import 1win session token" else "Hide session token import"
+        }
+
+        binding.btnImportSession.setOnClickListener {
+            val token = binding.etSessionToken.text?.toString()?.trim().orEmpty()
+            if (token.isBlank()) {
+                showFeedback("Paste a base64 or JSON storageState token first.", isError = true)
+                return@setOnClickListener
+            }
+            runApiAction(
+                busyMessage = "Saving encrypted session...",
+                call = { url -> MonitorApiClient.importSessionToken(url, token) },
+                onSuccess = {
+                    binding.etSessionToken.setText("")
+                    binding.layoutSessionImport.visibility = View.GONE
+                    binding.btnToggleSessionImport.text = "Import 1win session token"
+                    showFeedback("1win session token saved encrypted.", isError = false)
+                }
+            )
+        }
+
+        // Alarm & Firebase controls (unchanged reliability!)
         binding.btnTestAlarm.setOnClickListener {
             val payload = AlarmPayload(
                 alertId = "test-${System.currentTimeMillis()}",
@@ -88,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                 body = "Amount: 1000 NPR — Tap STOP to silence.",
                 playerId = "22187128",
                 amount = "1000",
-                message = "Your native Android alarm is working loudly even over the lock screen!",
+                message = "Native lock-screen alarm is working loudly even in silent mode.",
                 timestampMs = System.currentTimeMillis()
             )
             AlarmForegroundService.startAlarm(this, payload, allowDuplicate = true)
@@ -96,7 +322,22 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnStopAlarmMain.setOnClickListener {
             AlarmForegroundService.stopAlarm(this)
-            Toast.makeText(this, "Alarm stopped", Toast.LENGTH_SHORT).show()
+            showFeedback("Alarm stopped.", isError = false)
+        }
+
+        binding.btnResubscribeFcm.setOnClickListener {
+            connectFcm()
+        }
+
+        binding.btnCopyToken.setOnClickListener {
+            val token = AlarmPrefs.getFcmToken(this)
+            if (token.isBlank()) {
+                showFeedback("No FCM token yet — check google-services.json.", isError = true)
+                return@setOnClickListener
+            }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("FCM Token", token))
+            Toast.makeText(this, "FCM token copied", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnPermNotifications.setOnClickListener {
@@ -119,15 +360,6 @@ class MainActivity : AppCompatActivity() {
             openExactAlarmSettings()
         }
 
-        binding.btnRefreshStatus.setOnClickListener {
-            fetchLiveMonitorStatus()
-        }
-
-        binding.btnOpenWeb.setOnClickListener {
-            val base = AlarmPrefs.getDashboardUrl(this).trimEnd('/')
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$base/refill-monitor")))
-        }
-
         binding.btnSaveSettings.setOnClickListener {
             val oldTopic = AlarmPrefs.getTopic(this)
             val newTopic = binding.etFcmTopic.text?.toString()?.trim().orEmpty()
@@ -145,15 +377,249 @@ class MainActivity : AppCompatActivity() {
                     updateFcmStatusUi(ok, detail)
                 }
             }
-            Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+            showFeedback("Connection settings saved.", isError = false)
+            fetchLiveSnapshot(showErrorBanner = true)
         }
+
+        binding.btnOpenWeb.setOnClickListener {
+            val base = AlarmPrefs.getDashboardUrl(this).trimEnd('/')
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$base/refill-monitor")))
+        }
+    }
+
+    private fun fetchLiveSnapshot(showErrorBanner: Boolean) {
+        val baseUrl = AlarmPrefs.getDashboardUrl(this)
+        thread {
+            val result = MonitorApiClient.fetchSnapshot(baseUrl)
+            runOnUiThread {
+                if (result.ok && result.snapshot != null) {
+                    applySnapshot(result.snapshot)
+                } else if (showErrorBanner) {
+                    showFeedback(result.error ?: "Could not reach $baseUrl", isError = true)
+                    binding.tvHeaderSubtitle.text = "Offline — check URL or connection"
+                    setDotColor(R.color.accent_red)
+                }
+            }
+        }
+    }
+
+    private fun runApiAction(
+        busyMessage: String,
+        call: (baseUrl: String) -> ApiCallResult,
+        onSuccess: (ApiCallResult) -> Unit
+    ) {
+        if (isBusy) return
+        setBusy(true)
+        showFeedback(busyMessage, isError = false, autoHide = false)
+        val baseUrl = AlarmPrefs.getDashboardUrl(this)
+
+        thread {
+            val result = call(baseUrl)
+            runOnUiThread {
+                setBusy(false)
+                result.snapshot?.let { applySnapshot(it) }
+                if (result.ok) {
+                    onSuccess(result)
+                } else {
+                    showFeedback(result.error ?: "Request failed.", isError = true, autoHide = false)
+                }
+            }
+        }
+    }
+
+    private fun setBusy(busy: Boolean) {
+        isBusy = busy
+        val enabled = !busy
+        binding.btnToggleCloudCron.isEnabled = enabled
+        binding.btnRunCloudNow.isEnabled = enabled
+        binding.btnSaveAndLogin.isEnabled = enabled
+        binding.btnSaveCredsOnly.isEnabled = enabled
+        binding.btnClearCreds.isEnabled = enabled
+        binding.btnSaveConfig.isEnabled = enabled
+        binding.btnImportSession.isEnabled = enabled
+    }
+
+    private fun applySnapshot(s: MonitorSnapshotData) {
+        currentSnapshot = s
+
+        // Header live state
+        if (s.cloudEnabled) {
+            setDotColor(R.color.accent_emerald)
+            binding.tvHeaderSubtitle.text = "Cloud active · ${s.config.intervalSeconds}s · ${s.config.ids.size} ID(s)"
+        } else {
+            setDotColor(R.color.accent_amber)
+            binding.tvHeaderSubtitle.text = "Cloud paused · ${s.config.ids.size} ID(s)"
+        }
+
+        // Top pill badges (exact match to web app)
+        styleBadge(
+            binding.badgeCron,
+            if (s.cloudEnabled) "Cron: Active (${s.config.intervalSeconds}s)" else "Cron: Paused",
+            if (s.cloudEnabled) R.color.accent_emerald_solid else R.color.surface_muted,
+            if (s.cloudEnabled) R.color.white else R.color.text_secondary
+        )
+        styleBadge(
+            binding.badgeSession,
+            if (s.hasCloudSession) "Session synced" else "No session",
+            if (s.hasCloudSession) R.color.accent_blue_solid else R.color.surface_muted,
+            if (s.hasCloudSession) R.color.white else R.color.text_secondary
+        )
+        styleBadge(
+            binding.badgeLogin,
+            if (s.hasCloudCredentials) "Login saved" else "No login",
+            if (s.hasCloudCredentials) R.color.accent_emerald_dim else R.color.surface_muted,
+            if (s.hasCloudCredentials) R.color.accent_emerald else R.color.text_secondary
+        )
+        updateFcmHeaderBadge()
+
+        // KPI metrics
+        binding.tvStatCycles.text = s.cycleCount.toString()
+        binding.tvStatAlerts.text = s.alertCount.toString()
+        binding.tvStatActiveId.text = s.currentPlayerId
+            ?: s.config.ids.firstOrNull()
+            ?: "—"
+        binding.tvStatLastRun.text = MonitorApiClient.formatIsoTime(s.lastCycleAt)
+
+        // Cloud pause / resume button
+        if (s.cloudEnabled) {
+            binding.btnToggleCloudCron.text = "Pause cron"
+            binding.btnToggleCloudCron.setIconResource(R.drawable.ic_pause)
+        } else {
+            binding.btnToggleCloudCron.text = "Resume cron"
+            binding.btnToggleCloudCron.setIconResource(R.drawable.ic_play)
+        }
+
+        // Last error banner
+        val err = s.lastError
+        if (!err.isNullOrBlank()) {
+            binding.layoutLastError.visibility = View.VISIBLE
+            binding.tvLastErrorText.text = err
+            val isAuth = Regex("/login|session|unauthorized|unauthenticated|credential|auth", RegexOption.IGNORE_CASE)
+                .containsMatchIn(err)
+            binding.btnLastErrorRelogin.visibility = if (isAuth) View.VISIBLE else View.GONE
+        } else {
+            binding.layoutLastError.visibility = View.GONE
+        }
+
+        // 1win Login Credentials card
+        if (s.hasCloudCredentials) {
+            styleBadge(
+                binding.tvCredsStatusBadge,
+                "Saved · Auto ${s.autoReloginIntervalMinutes}m",
+                R.color.accent_emerald_solid,
+                R.color.white
+            )
+            binding.tvCredsDescription.text = if (!s.loginHint.isNullOrBlank()) {
+                "Encrypted login saved for ${s.loginHint}. Auto re-logins every ${s.autoReloginIntervalMinutes} minutes."
+            } else {
+                "Encrypted login saved. Auto re-logins every ${s.autoReloginIntervalMinutes} minutes."
+            }
+            binding.etLoginId.hint = if (!s.loginHint.isNullOrBlank()) {
+                "Saved (${s.loginHint}) — enter to update"
+            } else {
+                "Saved — enter new ID to update"
+            }
+            binding.btnSaveAndLogin.text = "Login to 1win now"
+            binding.btnClearCreds.visibility = View.VISIBLE
+        } else {
+            styleBadge(
+                binding.tvCredsStatusBadge,
+                "Not saved",
+                R.color.surface_muted,
+                R.color.text_secondary
+            )
+            binding.tvCredsDescription.text =
+                "Enter your 1win email/ID & password once. Saved encrypted on the server with automatic 40m re-login."
+            binding.etLoginId.hint = "1win email or login ID"
+            binding.btnSaveAndLogin.text = "Save & Login to 1win"
+            binding.btnClearCreds.visibility = View.GONE
+        }
+
+        if (s.hasCloudCredentials && (!s.lastLoginAt.isNullOrBlank() || !s.nextReloginAt.isNullOrBlank())) {
+            binding.layoutLoginTimes.visibility = View.VISIBLE
+            binding.tvLastLoginAt.text = "Last: ${MonitorApiClient.formatIsoTime(s.lastLoginAt)}"
+            binding.tvNextReloginAt.text = "Next: ${MonitorApiClient.formatIsoTime(s.nextReloginAt)}"
+        } else {
+            binding.layoutLoginTimes.visibility = View.GONE
+        }
+
+        // Sync IDs/amount/interval once on initial load so typing isn't overwritten by polling
+        if (!configFieldsInitialized) {
+            syncConfigFields(s)
+            configFieldsInitialized = true
+        }
+
+        renderFilteredLogs()
+    }
+
+    private fun syncConfigFields(s: MonitorSnapshotData) {
+        binding.etPlayerIds.setText(s.config.ids.joinToString("\n"))
+        binding.etAmount.setText(s.config.amount.toString())
+        binding.etIntervalSec.setText(s.config.intervalSeconds.toString())
+    }
+
+    private fun renderFilteredLogs() {
+        val allLogs = currentSnapshot?.logs.orEmpty()
+        val filtered = when (activeFilter) {
+            LogFilter.ALL -> allLogs
+            LogFilter.ALERT -> allLogs.filter { it.outcome == "ALERT" }
+            LogFilter.ERROR -> allLogs.filter { it.outcome == "ERROR" || it.outcome == "AUTH_REQUIRED" }
+            LogFilter.IGNORED -> allLogs.filter { it.outcome == "IGNORED" }
+        }
+        binding.tvLogCount.text = "${filtered.size} ${if (filtered.size == 1) "entry" else "entries"}"
+        logAdapter.submitList(filtered)
+
+        if (filtered.isEmpty()) {
+            binding.tvEmptyLogs.visibility = View.VISIBLE
+            binding.rvCheckLogs.visibility = View.GONE
+            binding.tvEmptyLogs.text = if (allLogs.isEmpty()) {
+                "No checks recorded yet. Trigger a cloud run or configure your 1win login in IDs & Login."
+            } else {
+                "No entries match this filter."
+            }
+        } else {
+            binding.tvEmptyLogs.visibility = View.GONE
+            binding.rvCheckLogs.visibility = View.VISIBLE
+        }
+    }
+
+    private fun showFeedback(message: String, isError: Boolean, autoHide: Boolean = true) {
+        bannerHandler.removeCallbacks(hideBannerRunnable)
+        binding.layoutFeedbackBanner.visibility = View.VISIBLE
+        binding.layoutFeedbackBanner.setBackgroundResource(
+            if (isError) R.drawable.bg_banner_error else R.drawable.bg_banner_success
+        )
+        binding.tvFeedbackBanner.text = message
+        binding.btnFeedbackAction.visibility = View.GONE
+        if (autoHide && !isError) {
+            bannerHandler.postDelayed(hideBannerRunnable, 5_000L)
+        }
+    }
+
+    private fun styleBadge(view: android.widget.TextView, text: String, bgColorRes: Int, textColorRes: Int) {
+        view.text = text
+        view.setTextColor(ContextCompat.getColor(this, textColorRes))
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * resources.displayMetrics.density
+            setColor(ContextCompat.getColor(this@MainActivity, bgColorRes))
+        }
+        view.background = bg
+    }
+
+    private fun setDotColor(colorRes: Int) {
+        val dot = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(ContextCompat.getColor(this@MainActivity, colorRes))
+        }
+        binding.viewHeaderStatusDot.background = dot
     }
 
     private fun connectFcm() {
         val topic = AlarmPrefs.getTopic(this)
         binding.tvFcmTopic.text = "Topic: $topic"
         binding.tvFcmStatus.text = "Connecting to Firebase..."
-        binding.tvFcmStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
+        binding.tvFcmStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_amber_text))
 
         FcmHelper.subscribeToConfiguredTopic(this) { ok, detail ->
             runOnUiThread {
@@ -166,16 +632,27 @@ class MainActivity : AppCompatActivity() {
                 binding.tvFcmToken.text = if (!token.isNullOrBlank()) {
                     "Token: $token"
                 } else {
-                    "Token: unavailable (awaiting google-services.json)"
+                    "Token: unavailable"
                 }
             }
         }
     }
 
     private fun updateFcmStatusUi(ok: Boolean, detail: String) {
+        fcmConnected = ok
         binding.tvFcmStatus.text = detail
-        val colorRes = if (ok) R.color.accent_emerald else R.color.accent_amber
+        val colorRes = if (ok) R.color.accent_emerald else R.color.accent_amber_text
         binding.tvFcmStatus.setTextColor(ContextCompat.getColor(this, colorRes))
+        updateFcmHeaderBadge()
+    }
+
+    private fun updateFcmHeaderBadge() {
+        styleBadge(
+            binding.badgeFcmHeader,
+            if (fcmConnected) "Alarm: Ready" else "Alarm: Check FCM",
+            if (fcmConnected) R.color.accent_emerald_dim else R.color.accent_amber_dim,
+            if (fcmConnected) R.color.accent_emerald else R.color.accent_amber_text
+        )
     }
 
     private fun refreshLastAlertText() {
@@ -215,13 +692,13 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        fun icon(ok: Boolean) = if (ok) "OK" else "NEEDED"
+        fun status(ok: Boolean) = if (ok) "OK" else "Needed"
 
         binding.tvPermSummary.text = buildString {
-            appendLine("• Notifications: ${icon(notifOk)}")
-            appendLine("• Battery Unrestricted: ${icon(batteryOk)}")
-            appendLine("• Full-Screen Alarm: ${icon(fullScreenOk)}")
-            append("• Exact Alarms (Snooze): ${icon(exactAlarmOk)}")
+            appendLine("Notifications: ${status(notifOk)}")
+            appendLine("Battery unrestricted: ${status(batteryOk)}")
+            appendLine("Full-screen alarm: ${status(fullScreenOk)}")
+            append("Exact alarms (snooze): ${status(exactAlarmOk)}")
         }
     }
 
@@ -260,10 +737,10 @@ class MainActivity : AppCompatActivity() {
                 startActivity(intent)
                 return
             } catch (_: Throwable) {
-                // Fall through to app settings
+                // Fall through
             }
         }
-        Toast.makeText(this, "Full-screen alarms are automatically enabled on this Android version.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Automatically allowed on this Android version.", Toast.LENGTH_SHORT).show()
     }
 
     private fun openExactAlarmSettings() {
@@ -279,70 +756,10 @@ class MainActivity : AppCompatActivity() {
                 // Fall through
             }
         }
-        Toast.makeText(this, "Exact alarms are automatically enabled on this Android version.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Automatically allowed on this Android version.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun fetchLiveMonitorStatus() {
-        val urlText = binding.etDashboardUrl.text?.toString()?.trim()?.trimEnd('/').orEmpty()
-            .ifBlank { AlarmPrefs.getDashboardUrl(this) }
-        AlarmPrefs.setDashboardUrl(this, urlText)
-        binding.tvLiveStatus.text = "Fetching status..."
-
-        thread {
-            var conn: HttpURLConnection? = null
-            try {
-                val url = URL("$urlText/api/refill-monitor")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                }
-                val code = conn.responseCode
-                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader()
-                    ?.use { it.readText() }
-                    .orEmpty()
-
-                if (code !in 200..299) {
-                    runOnUiThread {
-                        binding.tvLiveStatus.text = "HTTP $code while checking $urlText/api/refill-monitor"
-                    }
-                    return@thread
-                }
-
-                val json = JSONObject(body)
-                val cloudEnabled = json.optBoolean("cloudEnabled", true)
-                val cycleCount = json.optInt("cycleCount", 0)
-                val alertCount = json.optInt("alertCount", 0)
-                val lastSource = json.optString("lastSource", "unknown")
-                val lastError = if (json.isNull("lastError")) "" else json.optString("lastError", "")
-                val lastCycleAt = if (json.isNull("lastCycleAt")) "" else json.optString("lastCycleAt", "")
-
-                val latestAlertObj = json.optJSONObject("latestAlert")
-                val latestAlertLine = if (latestAlertObj != null) {
-                    "Latest Alert: ID ${latestAlertObj.optString("playerId")} (${latestAlertObj.optInt("amount")} NPR)"
-                } else {
-                    "Latest Alert: none"
-                }
-
-                val summary = buildString {
-                    appendLine("Cloud Monitor: ${if (cloudEnabled) "ACTIVE" else "PAUSED"}")
-                    appendLine("Cycles: $cycleCount  •  Alerts: $alertCount  •  Source: $lastSource")
-                    appendLine(latestAlertLine)
-                    if (lastCycleAt.isNotBlank()) appendLine("Last Check: $lastCycleAt")
-                    if (lastError.isNotBlank()) append("Error: $lastError")
-                }.trim()
-
-                runOnUiThread {
-                    binding.tvLiveStatus.text = summary
-                }
-            } catch (t: Throwable) {
-                runOnUiThread {
-                    binding.tvLiveStatus.text = "Failed: ${t.message ?: "Network error"}"
-                }
-            } finally {
-                conn?.disconnect()
-            }
-        }
+    companion object {
+        private const val POLL_INTERVAL_MS = 10_000L
     }
 }

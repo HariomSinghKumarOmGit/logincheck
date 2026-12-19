@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LoginAuto Alarm</string>
+    <string name="app_name">Refill Monitor</string>
     <string name="alarm_channel_name">Refill Alarm (Loud)</string>
     <string name="alarm_channel_desc">Urgent full-screen alarm alerts when a refill condition is triggered.</string>
     <string name="status_channel_name">Alarm Status</string>
     <string name="status_channel_desc">Low-priority status updates.</string>
     <string name="default_dashboard_url">https://logincheck-seven.vercel.app</string>
     <string name="default_fcm_topic">refill_alerts</string>
+    <string name="nav_monitor">Monitor</string>
+    <string name="nav_account">IDs &amp; Login</string>
+    <string name="nav_alarm">Alarm</string>
 </resources>

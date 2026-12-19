@@ -1,19 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_dark">#0B0F17</color>
-    <color name="surface_dark">#141B29</color>
-    <color name="surface_stroke">#243047</color>
+    <!-- Exact Next.js .dark zinc palette (src/app/globals.css) -->
+    <color name="bg_dark">#09090B</color>
+    <color name="surface_dark">#111114</color>
+    <color name="surface_muted">#18181B</color>
+    <color name="surface_stroke">#27272A</color>
     <color name="text_primary">#F8FAFC</color>
-    <color name="text_secondary">#94A3B8</color>
+    <color name="text_secondary">#A1A1AA</color>
+    <color name="text_tertiary">#71717A</color>
+
+    <!-- Semantic status accents matching /refill-monitor badges -->
     <color name="accent_emerald">#10B981</color>
-    <color name="accent_emerald_dim">#133A2E</color>
+    <color name="accent_emerald_solid">#059669</color>
+    <color name="accent_emerald_dim">#0D281E</color>
+    <color name="accent_emerald_stroke">#1D4D3B</color>
+
+    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_blue_solid">#2563EB</color>
+    <color name="accent_blue_dim">#111E38</color>
+
     <color name="accent_amber">#F59E0B</color>
-    <color name="accent_amber_dim">#3B2B11</color>
+    <color name="accent_amber_text">#FBBF24</color>
+    <color name="accent_amber_dim">#2B1E08</color>
+    <color name="accent_amber_stroke">#52380E</color>
+
     <color name="accent_red">#EF4444</color>
     <color name="accent_red_dark">#991B1B</color>
-    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_red_dim">#2B0F12</color>
+    <color name="accent_red_stroke">#5C1D24</color>
+
+    <!-- Full-screen lock-screen alarm -->
     <color name="alarm_bg">#1A0707</color>
     <color name="alarm_ring">#DC2626</color>
+
     <color name="white">#FFFFFF</color>
     <color name="black">#000000</color>
 </resources>
