@@ -46,3 +46,11 @@ next-env.d.ts
 .refill-monitor-auth.json
 .refill-monitor-key
 .refill-monitor-push.json
+
+# android app build outputs & firebase secrets
+android-app/.gradle/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+android-app/app/google-services.json
+*firebase-adminsdk*.json

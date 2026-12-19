@@ -259,6 +259,9 @@ jobs:
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_DEFAULT_CHAT_ID: ${{ secrets.TELEGRAM_DEFAULT_CHAT_ID }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_FCM_TOPIC: ${{ secrets.FIREBASE_FCM_TOPIC || vars.FIREBASE_FCM_TOPIC }}
+          FCM_DEVICE_TOKEN: ${{ secrets.FCM_DEVICE_TOKEN }}
           INPUT_IDS: ${{ inputs.ids }}
           INPUT_AMOUNT: ${{ inputs.amount }}
           INPUT_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}

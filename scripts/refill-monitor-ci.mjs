@@ -13,6 +13,7 @@ import {
   isAuthenticatedShellVisible,
   waitForAuthOrRefillReady,
 } from '../src/lib/refill-monitor/checker.mjs';
+import { sendFcmAlarmPush } from '../src/lib/notifications/fcm.mjs';
 
 const RELOGIN_INTERVAL_MS = 40 * 60 * 1000;
 
@@ -237,7 +238,35 @@ async function sendAlerts(pool, alert) {
     }
   }
 
-  // 2. Telegram (optional)
+  // 2. Native Android Alarm via Firebase Cloud Messaging (optional)
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    try {
+      const fcmRes = await sendFcmAlarmPush({
+        title,
+        body,
+        alertId: String(alert.alertId || Date.now()),
+        playerId: String(alert.playerId || ''),
+        amount: String(alert.amount ?? ''),
+        message: String(alert.message || ''),
+        url: '/refill-monitor',
+        timestamp: Date.now(),
+      });
+      if (fcmRes.skipped) {
+        console.warn(`[CI] FCM Alarm skipped: ${fcmRes.reason}`);
+      } else {
+        console.log(
+          `[CI] FCM Alarm dispatched: sent=${fcmRes.sent} failed=${fcmRes.failed} topic=${fcmRes.topic ?? 'none'} tokens=${fcmRes.tokenCount ?? 0}`
+        );
+        if (fcmRes.errors?.length) {
+          console.error('[CI] FCM Alarm errors:', fcmRes.errors.join(' | '));
+        }
+      }
+    } catch (err) {
+      console.error('[CI] FCM Alarm dispatch failed:', err);
+    }
+  }
+
+  // 3. Telegram (optional)
   const tgToken = process.env.TELEGRAM_BOT_TOKEN;
   const tgChatId = process.env.TELEGRAM_DEFAULT_CHAT_ID;
   if (tgToken && tgChatId) {

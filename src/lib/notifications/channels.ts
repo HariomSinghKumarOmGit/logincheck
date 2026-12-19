@@ -1,4 +1,5 @@
 import type { NotificationType } from '@/types/database';
+import { isFcmConfigured, sendFcmAlarmPush } from './fcm.mjs';
 
 export interface NotificationDispatchContext {
   userIds: string[];
@@ -76,7 +77,33 @@ export class WhatsAppNotificationChannel implements NotificationChannel {
   }
 }
 
+/**
+ * Optional native Android Alarm channel via Firebase Cloud Messaging (HTTP v1).
+ * Enable by setting FIREBASE_SERVICE_ACCOUNT_JSON (and optionally FIREBASE_FCM_TOPIC or FCM_DEVICE_TOKEN).
+ */
+export class FcmAlarmNotificationChannel implements NotificationChannel {
+  readonly name = 'fcm-alarm';
+
+  isEnabled(): boolean {
+    return isFcmConfigured();
+  }
+
+  async send(context: NotificationDispatchContext): Promise<void> {
+    await sendFcmAlarmPush({
+      title: context.title,
+      body: context.message,
+      alertId: `ch-${Date.now()}`,
+      message: context.message,
+      url: context.url ?? '/refill-monitor',
+      timestamp: Date.now(),
+    }).catch(() => {
+      // Non-blocking optional channel
+    });
+  }
+}
+
 export const optionalChannels: NotificationChannel[] = [
+  new FcmAlarmNotificationChannel(),
   new TelegramNotificationChannel(),
   new EmailNotificationChannel(),
   new WhatsAppNotificationChannel(),
