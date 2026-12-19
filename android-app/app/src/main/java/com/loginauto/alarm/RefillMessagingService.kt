@@ -39,6 +39,12 @@ class RefillMessagingService : FirebaseMessagingService() {
             timestampMs = ts
         )
 
-        AlarmForegroundService.startAlarm(applicationContext, payload, allowDuplicate = false)
+        AlarmPrefs.recordFcmPushReceived(applicationContext, title)
+        try {
+            AlarmForegroundService.startAlarm(applicationContext, payload, allowDuplicate = false)
+        } catch (_: Throwable) {
+            AlarmForegroundService.postFallbackNotification(applicationContext, payload)
+            AlarmScheduler.triggerImmediateAlarmClock(applicationContext, payload)
+        }
     }
 }

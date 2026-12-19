@@ -239,7 +239,7 @@ class AlarmForegroundService : Service() {
     }
 
     companion object {
-        const val ALARM_CHANNEL_ID = "refill_alarm_channel"
+        const val ALARM_CHANNEL_ID = "refill_alarm_channel_v2"
         const val ACTION_START = "com.loginauto.alarm.ACTION_START_ALARM"
         const val ACTION_STOP = "com.loginauto.alarm.ACTION_STOP_ALARM"
         const val ACTION_SNOOZE = "com.loginauto.alarm.ACTION_SNOOZE_ALARM"
@@ -265,12 +265,75 @@ class AlarmForegroundService : Service() {
                 description = context.getString(R.string.alarm_channel_desc)
                 enableVibration(true)
                 enableLights(true)
+                vibrationPattern = longArrayOf(0L, 800L, 400L, 800L, 400L)
                 setBypassDnd(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                // Sound is looped directly by MediaPlayer on USAGE_ALARM so it never cuts off
+                // Sound is looped directly by AlarmSoundEngine on USAGE_ALARM (defaults to bundled MP3)
                 setSound(null, null)
             }
             nm.createNotificationChannel(channel)
+        }
+
+        /**
+         * Posts the high-priority full-screen alarm notification directly via NotificationManager.
+         * Guarantees the user always sees a wake-up notification even if Android blocks FGS start.
+         */
+        fun postFallbackNotification(context: Context, payload: AlarmPayload) {
+            ensureAlarmChannel(context)
+            val fullScreenIntent = Intent(context, AlarmActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                payload.putInto(this)
+            }
+            val fullScreenPi = PendingIntent.getActivity(
+                context,
+                1001,
+                fullScreenIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val stopIntent = Intent(context, AlarmForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val stopPi = PendingIntent.getService(
+                context,
+                1002,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val snoozeIntent = Intent(context, AlarmForegroundService::class.java).apply {
+                action = ACTION_SNOOZE
+                payload.putInto(this)
+            }
+            val snoozePi = PendingIntent.getService(
+                context,
+                1003,
+                snoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, ALARM_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_alarm_bell)
+                .setContentTitle(payload.title)
+                .setContentText(payload.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(payload.body))
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setContentIntent(fullScreenPi)
+                .setFullScreenIntent(fullScreenPi, true)
+                .addAction(R.drawable.ic_stop, "STOP", stopPi)
+                .addAction(R.drawable.ic_alarm_bell, "SNOOZE ${SNOOZE_MINUTES}M", snoozePi)
+                .build()
+
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, notification)
+            } catch (_: Throwable) {
+                // Ignore if POST_NOTIFICATIONS was revoked
+            }
         }
 
         fun startAlarm(context: Context, payload: AlarmPayload, allowDuplicate: Boolean = false) {
@@ -278,19 +341,37 @@ class AlarmForegroundService : Service() {
                 return
             }
             ensureAlarmChannel(context)
+            // Always post the full-screen notification immediately so nothing can fail silently
+            postFallbackNotification(context, payload)
+
             val intent = Intent(context, AlarmForegroundService::class.java).apply {
                 action = ACTION_START
                 payload.putInto(this)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Throwable) {
+                // On Android 12–15 OEM restrictions, fall back to AlarmManager.setAlarmClock()
+                AlarmScheduler.triggerImmediateAlarmClock(context, payload)
+            }
         }
 
         fun stopAlarm(context: Context) {
             AlarmScheduler.cancelSnooze(context)
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_ID)
+            } catch (_: Throwable) {
+                // Ignore
+            }
             val intent = Intent(context, AlarmForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: Throwable) {
+                // Ignore if service was not running
+            }
         }
 
         fun snoozeAlarm(context: Context, payload: AlarmPayload) {

@@ -14,6 +14,8 @@ object AlarmPrefs {
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_LAST_ALERT_TIME = "last_alert_time"
     private const val KEY_LAST_ALERT_TITLE = "last_alert_title"
+    private const val KEY_LAST_FCM_TIME = "last_fcm_push_time"
+    private const val KEY_LAST_FCM_TITLE = "last_fcm_push_title"
 
     private const val DEDUP_WINDOW_MS = 2 * 60 * 1000L
 
@@ -80,6 +82,19 @@ object AlarmPrefs {
     fun getLastAlertSummary(context: Context): Pair<String, Long> {
         val title = prefs(context).getString(KEY_LAST_ALERT_TITLE, "").orEmpty()
         val time = prefs(context).getLong(KEY_LAST_ALERT_TIME, 0L)
+        return title to time
+    }
+
+    fun recordFcmPushReceived(context: Context, title: String) {
+        prefs(context).edit()
+            .putString(KEY_LAST_FCM_TITLE, title)
+            .putLong(KEY_LAST_FCM_TIME, System.currentTimeMillis())
+            .apply()
+    }
+
+    fun getLastFcmPushSummary(context: Context): Pair<String, Long> {
+        val title = prefs(context).getString(KEY_LAST_FCM_TITLE, "").orEmpty()
+        val time = prefs(context).getLong(KEY_LAST_FCM_TIME, 0L)
         return title to time
     }
 

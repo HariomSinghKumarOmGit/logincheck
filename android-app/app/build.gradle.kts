@@ -12,6 +12,19 @@ if (file("google-services.json").exists()) {
     logger.lifecycle("[LoginAutoAlarm] app/google-services.json not found — building without FCM plugin (alarm test mode).")
 }
 
+val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
+val ciVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.1"
+
+val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val keyAliasEnv = System.getenv("ANDROID_KEY_ALIAS")
+val keyPasswordEnv = System.getenv("ANDROID_KEY_PASSWORD")
+val hasCustomKeystore = !keystorePath.isNullOrBlank() &&
+    file(keystorePath).exists() &&
+    !keystorePassword.isNullOrBlank() &&
+    !keyAliasEnv.isNullOrBlank() &&
+    !keyPasswordEnv.isNullOrBlank()
+
 android {
     namespace = "com.loginauto.alarm"
     compileSdk = 35
@@ -20,13 +33,32 @@ android {
         applicationId = "com.loginauto.alarm"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = ciVersionName
+    }
+
+    if (hasCustomKeystore) {
+        signingConfigs {
+            create("persistent") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasEnv
+                keyPassword = keyPasswordEnv
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (hasCustomKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasCustomKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

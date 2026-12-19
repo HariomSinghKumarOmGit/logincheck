@@ -55,12 +55,17 @@ class AlarmSoundEngine(private val context: Context) {
         stop()
         when (option) {
             AlarmSoundOption.DEFAULT_TRACK -> {
-                val resUri = Uri.parse("android.resource://${context.packageName}/${R.raw.pigeon_default_alarm}")
-                if (!playUri(resUri, loop = true)) {
-                    playUri(resolveSystemAlarmUri(), loop = true)
+                // Play bundled MP3 via AssetFileDescriptor (far more reliable than android.resource:// URI)
+                if (!playRawResource(R.raw.pigeon_default_alarm, loop = true)) {
+                    // Fallback to loud pure-PCM hooter if MediaPlayer ever fails on a device
+                    playSynthesized(AlarmSoundOption.HOOTER, loop = true)
                 }
             }
-            AlarmSoundOption.SYSTEM -> playUri(resolveSystemAlarmUri(), loop = true)
+            AlarmSoundOption.SYSTEM -> {
+                if (!playUri(resolveSystemAlarmUri(), loop = true)) {
+                    playSynthesized(AlarmSoundOption.HOOTER, loop = true)
+                }
+            }
             AlarmSoundOption.CUSTOM -> {
                 val uri = customUriString?.takeIf { it.isNotBlank() }?.let {
                     try {
@@ -70,7 +75,9 @@ class AlarmSoundEngine(private val context: Context) {
                     }
                 }
                 if (uri == null || !playUri(uri, loop = true)) {
-                    playUri(resolveSystemAlarmUri(), loop = true)
+                    if (!playRawResource(R.raw.pigeon_default_alarm, loop = true)) {
+                        playSynthesized(AlarmSoundOption.HOOTER, loop = true)
+                    }
                 }
             }
             else -> playSynthesized(option, loop = true)
@@ -126,6 +133,36 @@ class AlarmSoundEngine(private val context: Context) {
             .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
+    }
+
+    private fun playRawResource(resId: Int, loop: Boolean): Boolean {
+        return try {
+            val afd = context.resources.openRawResourceFd(resId) ?: return false
+            val mp = MediaPlayer()
+            try {
+                mp.setAudioAttributes(alarmAudioAttributes())
+                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+                mp.isLooping = loop
+                mp.setVolume(1.0f, 1.0f)
+                mp.prepare()
+                mp.start()
+                mediaPlayer = mp
+                true
+            } catch (t: Throwable) {
+                try {
+                    afd.close()
+                } catch (_: Throwable) {
+                }
+                try {
+                    mp.release()
+                } catch (_: Throwable) {
+                }
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun playUri(uri: Uri?, loop: Boolean): Boolean {

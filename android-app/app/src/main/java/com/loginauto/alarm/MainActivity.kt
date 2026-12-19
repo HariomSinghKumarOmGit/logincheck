@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         binding.etFcmTopic.setText(AlarmPrefs.getTopic(this))
         binding.swVibrate.isChecked = AlarmPrefs.isVibrateEnabled(this)
 
+        binding.tvAppVersion.text = "App version: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
         setupNavigation()
         setupListeners()
         renderSoundPicker()
@@ -128,6 +129,9 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionSummary()
         fetchLiveSnapshot(showErrorBanner = true)
         maybePromptPermissionsUpfront()
+        AppUpdater.checkForUpdate(this, silentIfUpToDate = true) { status ->
+            binding.tvAppVersion.text = status
+        }
     }
 
     override fun onResume() {
@@ -428,6 +432,12 @@ class MainActivity : AppCompatActivity() {
         binding.btnOpenWeb.setOnClickListener {
             val base = AlarmPrefs.getDashboardUrl(this).trimEnd('/')
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$base/refill-monitor")))
+        }
+
+        binding.btnCheckUpdates.setOnClickListener {
+            AppUpdater.checkForUpdate(this, silentIfUpToDate = false) { status ->
+                binding.tvAppVersion.text = status
+            }
         }
     }
 
@@ -806,12 +816,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshLastAlertText() {
         val (title, timeMs) = AlarmPrefs.getLastAlertSummary(this)
-        if (timeMs <= 0L) {
-            binding.tvLastAlert.text = "Last alarm: none yet"
-            return
-        }
+        val (fcmTitle, fcmTimeMs) = AlarmPrefs.getLastFcmPushSummary(this)
         val fmt = SimpleDateFormat("dd MMM, hh:mm:ss a", Locale.getDefault())
-        binding.tvLastAlert.text = "Last alarm: $title (${fmt.format(Date(timeMs))})"
+        val alertLine = if (timeMs <= 0L) {
+            "Last alarm: none yet"
+        } else {
+            "Last alarm: $title (${fmt.format(Date(timeMs))})"
+        }
+        val fcmLine = if (fcmTimeMs <= 0L) {
+            "Last FCM push: none received yet"
+        } else {
+            "Last FCM push: $fcmTitle (${fmt.format(Date(fcmTimeMs))})"
+        }
+        binding.tvLastAlert.text = "$alertLine\n$fcmLine"
     }
 
     private fun getPermissionStates(): List<Boolean> {

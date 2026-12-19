@@ -54,3 +54,5 @@ android-app/build/
 android-app/app/build/
 android-app/app/google-services.json
 *firebase-adminsdk*.json
+*.jks
+*.keystore
