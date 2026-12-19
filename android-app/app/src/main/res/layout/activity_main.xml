@@ -1015,7 +1015,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
-                            android:text="Active: Industrial hooter. Tap any sound to select or play to preview."
+                            android:text="Active: One little pigeon (Default). Tap a row to select or play to preview."
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
 

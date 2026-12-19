@@ -751,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                     previewSoundEngine.playPreview(
                         option = option,
                         customUriString = customUri,
-                        durationMs = 3_200L
+                        durationMs = if (option == AlarmSoundOption.DEFAULT_TRACK) 7_000L else 3_200L
                     ) {
                         runOnUiThread {
                             if (previewingSoundId == option.id) {

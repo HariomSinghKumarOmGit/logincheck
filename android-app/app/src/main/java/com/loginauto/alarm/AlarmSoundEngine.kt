@@ -21,6 +21,7 @@ enum class AlarmSoundOption(
     val label: String,
     val description: String
 ) {
+    DEFAULT_TRACK("default_track", "One little pigeon (Default)", "Your bundled default alarm track"),
     SYSTEM("system", "Phone default alarm", "Your device's built-in alarm ringtone"),
     HOOTER("hooter", "Industrial hooter", "Loud dual-tone factory horn (matches web)"),
     POLICE("police", "Police siren", "Fast alternating wail & hi-lo siren sweep"),
@@ -29,12 +30,12 @@ enum class AlarmSoundOption(
     PEACOCK("peacock", "Peacock call", "Loud echoing peacock horn screech"),
     SCREAM("scream", "Screaming alarm", "Intense rising/falling vocal shriek siren"),
     TRUMPET("trumpet", "Trumpet fanfare", "Brassy reveille bugle wake-up blast"),
-    PIGEON("pigeon", "Little pigeon", "Rapid cooing pigeon warble alarm"),
+    PIGEON("pigeon", "Little pigeon (synth)", "Rapid cooing pigeon warble alarm"),
     CUSTOM("custom", "Custom audio file", "Any MP3, WAV, or OGG from your phone");
 
     companion object {
         fun fromId(raw: String?): AlarmSoundOption {
-            return entries.firstOrNull { it.id == raw } ?: HOOTER
+            return entries.firstOrNull { it.id == raw } ?: DEFAULT_TRACK
         }
     }
 }
@@ -53,6 +54,12 @@ class AlarmSoundEngine(private val context: Context) {
     fun playLoop(option: AlarmSoundOption, customUriString: String?) {
         stop()
         when (option) {
+            AlarmSoundOption.DEFAULT_TRACK -> {
+                val resUri = Uri.parse("android.resource://${context.packageName}/${R.raw.pigeon_default_alarm}")
+                if (!playUri(resUri, loop = true)) {
+                    playUri(resolveSystemAlarmUri(), loop = true)
+                }
+            }
             AlarmSoundOption.SYSTEM -> playUri(resolveSystemAlarmUri(), loop = true)
             AlarmSoundOption.CUSTOM -> {
                 val uri = customUriString?.takeIf { it.isNotBlank() }?.let {
