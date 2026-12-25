@@ -27,20 +27,122 @@ export async function gotoWithRetry(page, url) {
   }
 }
 
+function isPointerInterceptedError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /intercepts pointer events/i.test(msg);
+}
+
 /**
- * Dismisses any open refill confirmation modal if visible.
+ * Checks whether a blocking modal backdrop/overlay is currently visible on the page.
+ * @param {import('playwright-core').Page} page
+ * @returns {Promise<boolean>}
+ */
+async function hasBlockingOverlay(page) {
+  return page
+    .evaluate(() => {
+      const candidates = document.querySelectorAll(
+        '[class*="_overlay_" i], [class*="overlay" i], [role="dialog"], [aria-modal="true"]'
+      );
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      for (const el of candidates) {
+        if (!(el instanceof HTMLElement)) continue;
+        const style = window.getComputedStyle(el);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          parseFloat(style.opacity || '1') === 0 ||
+          style.pointerEvents === 'none'
+        ) {
+          continue;
+        }
+        const rect = el.getBoundingClientRect();
+        // Consider it blocking if it covers a substantial portion of the viewport
+        if (rect.width >= Math.max(200, vw * 0.4) && rect.height >= Math.max(200, vh * 0.4)) {
+          return true;
+        }
+      }
+      return false;
+    })
+    .catch(() => false);
+}
+
+/**
+ * Waits briefly for any blocking overlay/modal fade-out animation to finish.
+ * @param {import('playwright-core').Page} page
+ * @param {number} [timeoutMs]
+ */
+async function waitForOverlayToClear(page, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await hasBlockingOverlay(page))) return true;
+    await page.waitForTimeout(100);
+  }
+  return !(await hasBlockingOverlay(page));
+}
+
+/**
+ * Dismisses any open refill confirmation modal or blocking overlay if visible.
  * @param {import('playwright-core').Page} page
  */
 export async function dismissModalIfOpen(page) {
-  const cancelBtn = page.locator('button:has-text("Cancel")').first();
-  if (await cancelBtn.isVisible().catch(() => false)) {
-    const clicked = await cancelBtn
-      .click({ timeout: 800 })
+  const tryClickSafe = async (locator, timeout = 800) => {
+    if (!(await locator.isVisible().catch(() => false))) return false;
+    const clicked = await locator
+      .click({ timeout })
       .then(() => true)
       .catch(() => false);
     if (clicked) {
-      await page.waitForTimeout(150);
+      await waitForOverlayToClear(page, 600);
     }
+    return clicked;
+  };
+
+  // 1. Standard Cancel button (refill confirmation modal)
+  const cancelBtn = page.locator('button:has-text("Cancel")').first();
+  if (await tryClickSafe(cancelBtn, 1200)) {
+    if (!(await hasBlockingOverlay(page))) return;
+  }
+
+  // 2. Check if a blocking overlay/modal is still open
+  if (!(await hasBlockingOverlay(page))) return;
+
+  // 3. Try safe close/dismiss buttons inside modal/overlay roots
+  const closeSelectors = [
+    '[role="dialog"] button[aria-label*="close" i]',
+    '[aria-modal="true"] button[aria-label*="close" i]',
+    '[class*="_root_" i] button[aria-label*="close" i]',
+    '[role="dialog"] button:has-text("Close")',
+    '[aria-modal="true"] button:has-text("Close")',
+    '[class*="_root_" i] button:has-text("Close")',
+    '[role="dialog"] button:has-text("OK")',
+    '[aria-modal="true"] button:has-text("OK")',
+    '[class*="_root_" i] button:has-text("OK")',
+    '[role="dialog"] button:has-text("Got it")',
+    '[aria-modal="true"] button:has-text("Got it")',
+    '[class*="_root_" i] button:has-text("Got it")',
+    '[class*="_close_" i]',
+  ];
+
+  for (const selector of closeSelectors) {
+    if (await tryClickSafe(page.locator(selector).first(), 800)) {
+      if (!(await hasBlockingOverlay(page))) return;
+    }
+  }
+
+  // 4. Press Escape to close keyboard-dismissible modals
+  await page.keyboard.press('Escape').catch(() => {});
+  if (await waitForOverlayToClear(page, 600)) return;
+
+  // 5. Click the overlay backdrop near the corner as a last non-destructive dismissal
+  const overlay = page
+    .locator('[class*="_overlay_" i], [class*="overlay" i]')
+    .first();
+  if (await overlay.isVisible().catch(() => false)) {
+    await overlay
+      .click({ position: { x: 8, y: 8 }, timeout: 800 })
+      .catch(() => {});
+    await waitForOverlayToClear(page, 600);
   }
 }
 
@@ -922,7 +1024,7 @@ export async function forceCredentialRelogin(page, loginId, password) {
  * @param {import('playwright-core').Page} page
  * @param {string} playerId
  * @param {number} amount
- * @param {{ loginEmail?: string; loginPassword?: string; _retriedOnAuth?: boolean; _reauthenticated?: boolean }} [authOptions]
+ * @param {{ loginEmail?: string; loginPassword?: string; _retriedOnAuth?: boolean; _retriedOnOverlay?: boolean; _reauthenticated?: boolean }} [authOptions]
  * @returns {Promise<{ outcome: 'ALERT' | 'IGNORED' | 'OTHER' | 'ERROR' | 'AUTH_REQUIRED'; message: string; reauthenticated?: boolean }>}
  */
 export async function checkSingleId(page, playerId, amount, authOptions = {}) {
@@ -1011,7 +1113,27 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
     apiTracker.reset();
 
     const searchBtn = page.locator('button:has-text("Search")').first();
-    await searchBtn.click({ timeout: 5000 });
+    try {
+      await searchBtn.click({ timeout: 5000 });
+    } catch (err) {
+      if (!isPointerInterceptedError(err)) throw err;
+      await dismissModalIfOpen(page).catch(() => {});
+      await page.waitForTimeout(200);
+      try {
+        await searchBtn.click({ timeout: 5000 });
+      } catch (retryErr) {
+        if (!isPointerInterceptedError(retryErr) || authOptions._retriedOnOverlay) {
+          throw retryErr;
+        }
+        await gotoWithRetry(page, TARGET_URL).catch(() => {});
+        await waitForAuthOrRefillReady(page, 6000);
+        return checkSingleId(page, playerId, amount, {
+          ...authOptions,
+          _retriedOnOverlay: true,
+          _reauthenticated: reauthenticated,
+        });
+      }
+    }
 
     // Give the Search request / UI state a brief moment to update so stale amountInput from a prior ID isn't mistaken as resolved
     await page.waitForTimeout(wasAmountVisible ? 450 : 200);
@@ -1129,7 +1251,14 @@ export async function checkSingleId(page, playerId, amount, authOptions = {}) {
 
     await beginToastCapture(page);
     apiTracker.reset();
-    await replenishBtn.click({ timeout: 5000 });
+    try {
+      await replenishBtn.click({ timeout: 5000 });
+    } catch (err) {
+      if (!isPointerInterceptedError(err)) throw err;
+      await dismissModalIfOpen(page).catch(() => {});
+      await page.waitForTimeout(200);
+      await replenishBtn.click({ timeout: 5000 });
+    }
 
     const confirmBtn = page.locator('button:has-text("Confirm")').first();
     let confirmVisible = false;
