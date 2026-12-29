@@ -1156,6 +1156,39 @@ export default function RefillMonitorPage() {
     }
   };
 
+  const handleClearLogs = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/refill-monitor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'clear_logs' }),
+      });
+      const data = await parseJsonSafe<MonitorSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'error',
+          text: data?.error ?? `Failed to clear logs (HTTP ${res.status}).`,
+        });
+      } else {
+        lastHandledAlertIdRef.current = null;
+        applySnapshot(data);
+        setFeedback({
+          type: 'success',
+          text: 'Cleared check logs and reset counters.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to clear logs.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleToggleCloudCron = async () => {
     unlockAudio();
     setBusy(true);
@@ -2025,16 +2058,31 @@ export default function RefillMonitorPage() {
                     Alerts with sound &amp; Web Push on &ldquo;Cash limit exceeded&rdquo; or low profile cash (&ldquo;Insufficient funds&rdquo; / &ldquo;Not enough balance&rdquo;); ignores &ldquo;User not allowed to make deposit&rdquo;.
                   </CardDescription>
                 </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void fetchSnapshot()}
-                  className="gap-1.5"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Refresh
-                </Button>
+                <div className="flex items-center gap-1">
+                  {snapshot?.logs && snapshot.logs.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={handleClearLogs}
+                      disabled={busy}
+                      className="gap-1.5 text-muted-foreground hover:text-foreground"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Clear Logs
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void fetchSnapshot()}
+                    className="gap-1.5"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Refresh
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent>
                 {!snapshot?.logs || snapshot.logs.length === 0 ? (
