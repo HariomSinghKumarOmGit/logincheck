@@ -26,6 +26,9 @@ function getDbConnectionString() {
     process.env.DATABASE_URL ||
     process.env.POSTGRES_PRISMA_URL ||
     process.env.POSTGRES_URL_NON_POOLING ||
+    process.env.LOGINCHECK_WIN_POSTGRES_URL ||
+    process.env.LOGINCHECK_WIN_POSTGRES_PRISMA_URL ||
+    process.env.LOGINCHECK_WIN_POSTGRES_URL_NON_POOLING ||
     ''
   );
 }

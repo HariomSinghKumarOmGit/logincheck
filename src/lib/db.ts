@@ -10,7 +10,10 @@ function getConnectionString(): string {
     process.env.POSTGRES_URL ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_PRISMA_URL ||
-    process.env.POSTGRES_URL_NON_POOLING;
+    process.env.POSTGRES_URL_NON_POOLING ||
+    process.env.LOGINCHECK_WIN_POSTGRES_URL ||
+    process.env.LOGINCHECK_WIN_POSTGRES_PRISMA_URL ||
+    process.env.LOGINCHECK_WIN_POSTGRES_URL_NON_POOLING;
 
   if (!url) {
     throw new Error(
@@ -25,7 +28,10 @@ export function isDatabaseConfigured(): boolean {
     process.env.POSTGRES_URL ||
       process.env.DATABASE_URL ||
       process.env.POSTGRES_PRISMA_URL ||
-      process.env.POSTGRES_URL_NON_POOLING
+      process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.LOGINCHECK_WIN_POSTGRES_URL ||
+      process.env.LOGINCHECK_WIN_POSTGRES_PRISMA_URL ||
+      process.env.LOGINCHECK_WIN_POSTGRES_URL_NON_POOLING
   );
 }
 
