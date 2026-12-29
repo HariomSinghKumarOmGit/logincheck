@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   clearMonitorCredentials,
+  clearMonitorLogs,
   getAutomationSupport,
   getMonitorSnapshot,
   importCloudSession,
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest) {
         | 'save_credentials'
         | 'login_credentials'
         | 'clear_credentials'
+        | 'clear_logs'
         | 'trigger_github'
         | 'start'
         | 'stop';
@@ -86,6 +88,11 @@ export async function POST(req: NextRequest) {
 
     if (body.action === 'clear_credentials') {
       const snapshot = await clearMonitorCredentials();
+      return NextResponse.json(snapshot);
+    }
+
+    if (body.action === 'clear_logs') {
+      const snapshot = await clearMonitorLogs();
       return NextResponse.json(snapshot);
     }
 

@@ -15,6 +15,7 @@ import {
 import type { CheckOutcome } from './types';
 import {
   clearCloudRefillCredentials,
+  clearCloudRefillLogs,
   dispatchRefillAlertNotifications,
   getCloudRefillCredentials,
   getCloudRefillState,
@@ -520,10 +521,10 @@ export async function updateMonitorConfig(
 
   if (isDatabaseConfigured()) {
     await saveCloudRefillConfig({
-      ids: nextIds,
-      amount: nextAmount,
-      intervalSeconds: nextInterval,
-      cloudEnabled: partial.cloudEnabled,
+      ...(partial.ids !== undefined ? { ids: nextIds } : {}),
+      ...(partial.amount !== undefined ? { amount: nextAmount } : {}),
+      ...(partial.intervalSeconds !== undefined ? { intervalSeconds: nextInterval } : {}),
+      ...(partial.cloudEnabled !== undefined ? { cloudEnabled: partial.cloudEnabled } : {}),
     }).catch((err) => {
       console.error('[RefillMonitor] Failed to sync config to DB:', err);
     });
@@ -807,6 +808,21 @@ export async function syncLocalSessionToCloud(): Promise<MonitorSnapshot> {
     }
   }
 
+  return getMonitorSnapshot();
+}
+
+export async function clearMonitorLogs(): Promise<MonitorSnapshot> {
+  const state = getState();
+  state.logs = [];
+  state.cycleCount = 0;
+  state.alertCount = 0;
+  state.latestAlert = null;
+  state.lastError = null;
+  state.lastCycleAt = null;
+  state.nextCycleAt = null;
+  if (isDatabaseConfigured()) {
+    await clearCloudRefillLogs();
+  }
   return getMonitorSnapshot();
 }
 

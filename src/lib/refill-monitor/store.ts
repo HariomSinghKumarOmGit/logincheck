@@ -396,6 +396,24 @@ export async function recordCloudRefillLog(entry: {
   }
 }
 
+export async function clearCloudRefillLogs(): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  await Promise.all([
+    dbQuery(`delete from public.refill_monitor_logs`),
+    dbQuery(
+      `update public.refill_monitor_state
+       set cycle_count = 0,
+           alert_count = 0,
+           latest_alert = null,
+           last_error = null,
+           last_cycle_at = null,
+           next_cycle_at = null,
+           updated_at = now()
+       where id = 1`
+    ),
+  ]);
+}
+
 export async function updateCloudRefillRunMeta(meta: {
   cycleCount?: number;
   alertCount?: number;
