@@ -71,8 +71,17 @@ const DEFAULT_CONFIG: StoredRefillConfig = {
   intervalSeconds: 20,
 };
 
+let lastCloudStateError: string | null = null;
+
+export function getLastCloudStateError(): string | null {
+  return lastCloudStateError;
+}
+
 export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null> {
-  if (!isDatabaseConfigured()) return null;
+  if (!isDatabaseConfigured()) {
+    lastCloudStateError = null;
+    return null;
+  }
 
   try {
     const [stateRes, logsRes] = await Promise.all([
@@ -88,13 +97,34 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
         last_source: string | null;
         last_error: string | null;
         latest_alert: StoredRefillAlert | null;
-        encrypted_storage_state: string | null;
+        has_cloud_session: boolean;
         session_updated_at: string | null;
         last_login_at?: string | null;
-        encrypted_login_credentials: string | null;
+        has_cloud_credentials: boolean;
         login_hint: string | null;
         credentials_updated_at: string | null;
-      }>(`select * from public.refill_monitor_state where id = 1 limit 1`),
+      }>(
+        `select ids,
+                amount,
+                interval_seconds,
+                cloud_enabled,
+                cycle_count,
+                alert_count,
+                last_cycle_at,
+                next_cycle_at,
+                last_source,
+                last_error,
+                latest_alert,
+                (encrypted_storage_state is not null) as has_cloud_session,
+                session_updated_at,
+                last_login_at,
+                (encrypted_login_credentials is not null) as has_cloud_credentials,
+                login_hint,
+                credentials_updated_at
+         from public.refill_monitor_state
+         where id = 1
+         limit 1`
+      ),
       dbQuery<{
         id: string;
         cycle: number;
@@ -108,7 +138,7 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
         `select id, cycle, player_id, amount, outcome, message, source, created_at
          from public.refill_monitor_logs
          order by created_at desc
-         limit 150`
+         limit 50`
       ),
     ]);
 
@@ -117,13 +147,14 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
       ? row.ids.map(String).filter(Boolean)
       : DEFAULT_CONFIG.ids;
 
+    lastCloudStateError = null;
     return {
       dbConfigured: true,
       cloudEnabled: row?.cloud_enabled ?? true,
-      hasCloudSession: Boolean(row?.encrypted_storage_state),
+      hasCloudSession: Boolean(row?.has_cloud_session),
       sessionUpdatedAt: row?.session_updated_at ? new Date(row.session_updated_at).toISOString() : null,
       lastLoginAt: row?.last_login_at ? new Date(row.last_login_at).toISOString() : null,
-      hasCloudCredentials: Boolean(row?.encrypted_login_credentials),
+      hasCloudCredentials: Boolean(row?.has_cloud_credentials),
       loginHint: row?.login_hint ?? null,
       credentialsUpdatedAt: row?.credentials_updated_at
         ? new Date(row.credentials_updated_at).toISOString()
@@ -155,6 +186,7 @@ export async function getCloudRefillState(): Promise<CloudRefillSnapshot | null>
       })),
     };
   } catch (err) {
+    lastCloudStateError = err instanceof Error ? err.message : String(err);
     console.error('[RefillMonitorStore] Failed to read cloud state:', err);
     return null;
   }
@@ -348,6 +380,17 @@ export async function recordCloudRefillLog(entry: {
        values ($1, $2, $3, $4, $5, $6)`,
       [entry.cycle, entry.playerId, entry.amount, entry.outcome, entry.message, entry.source]
     );
+    // Periodically prune old logs to keep only the latest 500 rows (saves storage & egress)
+    if (entry.cycle % 25 === 0) {
+      await dbQuery(
+        `delete from public.refill_monitor_logs
+         where id in (
+           select id from public.refill_monitor_logs
+           order by created_at desc
+           offset 500
+         )`
+      );
+    }
   } catch (err) {
     console.error('[RefillMonitorStore] Failed to record log:', err);
   }

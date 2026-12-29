@@ -211,6 +211,7 @@ export async function ensureSchema(): Promise<void> {
         alter table public.refill_monitor_state add column if not exists encrypted_login_credentials text;
         alter table public.refill_monitor_state add column if not exists login_hint text;
         alter table public.refill_monitor_state add column if not exists credentials_updated_at timestamptz;
+        alter table public.refill_monitor_state add column if not exists last_login_at timestamptz;
         alter table public.refill_monitor_state alter column interval_seconds set default 20;
 
         do $$

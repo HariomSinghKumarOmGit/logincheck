@@ -18,6 +18,7 @@ import {
   dispatchRefillAlertNotifications,
   getCloudRefillCredentials,
   getCloudRefillState,
+  getLastCloudStateError,
   maskLoginId,
   recordCloudRefillLog,
   saveCloudRefillConfig,
@@ -420,7 +421,9 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
       latestAlert: cloud?.latestAlert ?? null,
       alertCount: cloud?.alertCount ?? 0,
       logs: cloud?.logs ?? [],
-      lastError: cloud?.lastError ?? null,
+      lastError:
+        cloud?.lastError ??
+        (getLastCloudStateError() ? `Database error: ${getLastCloudStateError()}` : null),
     };
   }
 
@@ -479,7 +482,10 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
     latestAlert: state.latestAlert ?? cloud?.latestAlert ?? null,
     alertCount: state.alertCount > 0 ? state.alertCount : (cloud?.alertCount ?? 0),
     logs: useLocalLogs ? state.logs : (cloud?.logs ?? []),
-    lastError: state.lastError ?? cloud?.lastError ?? null,
+    lastError:
+      state.lastError ??
+      cloud?.lastError ??
+      (getLastCloudStateError() ? `Database error: ${getLastCloudStateError()}` : null),
   };
 }
 
