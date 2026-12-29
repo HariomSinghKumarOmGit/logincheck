@@ -66,7 +66,7 @@ export function maskLoginId(raw: string): string {
 }
 
 const DEFAULT_CONFIG: StoredRefillConfig = {
-  ids: ['22187128', '2338464'],
+  ids: [],
   amount: 1000,
   intervalSeconds: 20,
 };
@@ -394,24 +394,6 @@ export async function recordCloudRefillLog(entry: {
   } catch (err) {
     console.error('[RefillMonitorStore] Failed to record log:', err);
   }
-}
-
-export async function clearCloudRefillLogs(): Promise<void> {
-  if (!isDatabaseConfigured()) return;
-  await Promise.all([
-    dbQuery(`delete from public.refill_monitor_logs`),
-    dbQuery(
-      `update public.refill_monitor_state
-       set cycle_count = 0,
-           alert_count = 0,
-           latest_alert = null,
-           last_error = null,
-           last_cycle_at = null,
-           next_cycle_at = null,
-           updated_at = now()
-       where id = 1`
-    ),
-  ]);
 }
 
 export async function updateCloudRefillRunMeta(meta: {

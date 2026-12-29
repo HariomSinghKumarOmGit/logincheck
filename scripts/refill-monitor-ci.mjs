@@ -101,7 +101,7 @@ async function ensureRefillTables(pool) {
 
     create table if not exists public.refill_monitor_state (
       id integer primary key default 1 check (id = 1),
-      ids jsonb not null default '["22187128", "2338464"]'::jsonb,
+      ids jsonb not null default '[]'::jsonb,
       amount integer not null default 1000,
       interval_seconds integer not null default 20,
       cloud_enabled boolean not null default true,
@@ -446,18 +446,17 @@ async function triggerNextWorkflowRun(loopDurationSeconds) {
 function resolveMonitorConfig(dbRow, localFileConfig) {
   const inputIds = parseIds(process.env.INPUT_IDS);
   const envIds = parseIds(process.env.REFILL_MONITOR_IDS);
-  const dbIds = Array.isArray(dbRow?.ids) ? dbRow.ids.map(String).filter(Boolean) : [];
+  const hasDbIds = Array.isArray(dbRow?.ids);
+  const dbIds = hasDbIds ? dbRow.ids.map(String).filter(Boolean) : [];
   const fileIds = Array.isArray(localFileConfig.ids) ? localFileConfig.ids.map(String).filter(Boolean) : [];
   const ids =
     inputIds.length > 0
       ? inputIds
-      : dbIds.length > 0
+      : hasDbIds
         ? dbIds
         : envIds.length > 0
           ? envIds
-          : fileIds.length > 0
-            ? fileIds
-            : ['22187128', '2338464'];
+          : fileIds;
 
   const inputAmount = Number(process.env.INPUT_AMOUNT);
   const envAmount = Number(process.env.REFILL_MONITOR_AMOUNT);

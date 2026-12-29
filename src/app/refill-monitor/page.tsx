@@ -284,7 +284,7 @@ function parseIdsInput(raw: string): string[] {
 
 export default function RefillMonitorPage() {
   const [snapshot, setSnapshot] = React.useState<MonitorSnapshot | null>(null);
-  const [idsText, setIdsText] = React.useState('22187128\n2338464');
+  const [idsText, setIdsText] = React.useState('');
   const [amountInput, setAmountInput] = React.useState('1000');
   const [intervalInput, setIntervalInput] = React.useState('20');
   const [sessionTokenInput, setSessionTokenInput] = React.useState('');
@@ -587,9 +587,7 @@ export default function RefillMonitorPage() {
 
       if (!initializedInputsRef.current) {
         initializedInputsRef.current = true;
-        if (data.config.ids.length > 0) {
-          setIdsText(data.config.ids.join('\n'));
-        }
+        setIdsText(data.config.ids.join('\n'));
         setAmountInput(String(data.config.amount));
         setIntervalInput(String(data.config.intervalSeconds));
       }
@@ -772,7 +770,7 @@ export default function RefillMonitorPage() {
     startHooterAlarm(
       {
         alertId: `test-${Date.now()}`,
-        playerId: parseIdsInput(idsText)[0] ?? '22187128',
+        playerId: parseIdsInput(idsText)[0] ?? 'TEST-ID',
         amount: Number(amountInput) || 1000,
         message: 'Test hooter alarm — runs up to 10 minutes until you click Dismiss.',
         timestamp: new Date().toISOString(),
@@ -1140,9 +1138,7 @@ export default function RefillMonitorPage() {
         });
       } else {
         applySnapshot(data);
-        if (data.config.ids.length > 0) {
-          setIdsText(data.config.ids.join('\n'));
-        }
+        setIdsText(data.config.ids.join('\n'));
         setAmountInput(String(data.config.amount));
         setIntervalInput(String(data.config.intervalSeconds));
         setFeedback({
@@ -1277,9 +1273,7 @@ export default function RefillMonitorPage() {
         });
       } else {
         applySnapshot(data);
-        if (data.config.ids.length > 0) {
-          setIdsText(data.config.ids.join('\n'));
-        }
+        setIdsText(data.config.ids.join('\n'));
         setAmountInput(String(data.config.amount));
         setIntervalInput(String(data.config.intervalSeconds));
         setFeedback({
@@ -1841,14 +1835,26 @@ export default function RefillMonitorPage() {
               </div>
 
               <div className="space-y-1.5 pt-2 border-t border-border">
-                <label className="text-xs font-medium text-muted-foreground">
-                  Player IDs (one per line or comma-separated)
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-muted-foreground">
+                    Player IDs (one per line or comma-separated)
+                  </label>
+                  {idsText.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setIdsText('')}
+                      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <textarea
                   rows={5}
                   value={idsText}
                   onChange={(e) => setIdsText(e.target.value)}
-                  placeholder="22187128&#10;2338464"
+                  placeholder="Enter player IDs (one per line or comma-separated)"
                   className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
                 />
               </div>

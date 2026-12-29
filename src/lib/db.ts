@@ -195,7 +195,7 @@ export async function ensureSchema(): Promise<void> {
 
         create table if not exists public.refill_monitor_state (
           id integer primary key default 1 check (id = 1),
-          ids jsonb not null default '["22187128", "2338464"]'::jsonb,
+          ids jsonb not null default '[]'::jsonb,
           amount integer not null default 1000,
           interval_seconds integer not null default 20,
           cloud_enabled boolean not null default true,
